@@ -1,0 +1,82 @@
+// Configure system printing dependencies and generate the library module.
+
+import std;
+import mcpp;
+import huxerui.rules;
+
+namespace {
+
+std::string quote(std::string_view value) {
+    std::string result = "'";
+    for (const auto ch : value) {
+        if (ch == '\'') {
+            result += "'\\''";
+        } else {
+            result += ch;
+        }
+    }
+    return result + "'";
+}
+
+bool configure_linux() {
+    const std::string output = std::string(mcpp::out_dir()) + "/print-pkg-config.txt";
+    const std::string command =
+        "pkg-config --cflags --libs 'gtk4 >= 4.14' cairo-pdf 'poppler-glib >= 0.82' cups > " +
+        quote(output) + " 2>&1";
+    const bool success = std::system(command.c_str()) == 0;
+    std::ifstream flags(output);
+    if (!success || !flags) {
+        std::cerr << flags.rdbuf();
+        return false;
+    }
+    std::string flag;
+    while (flags >> flag) {
+        if (flag.starts_with("-I")) {
+            mcpp::include_dir(flag.substr(2).c_str());
+        } else if (flag.starts_with("-L")) {
+            mcpp::link_search(flag.substr(2).c_str());
+        } else if (flag.starts_with("-l")) {
+            mcpp::link_lib(flag.substr(2).c_str());
+        } else if (flag.starts_with("-Wl,")) {
+            mcpp::link_flag(flag.c_str());
+        } else if (flag != "-pthread") {
+            mcpp::cxxflag(flag.c_str());
+        }
+    }
+    return true;
+}
+
+void configure_web() {
+    const char* root = std::getenv("HUXERUI_PRINT_PDFJS_DIR");
+    if (!root || !*root) {
+        return;
+    }
+    mcpp::cxxflag("-DHUXERUI_PRINT_HAVE_PDFJS");
+    for (const std::string_view file : {"pdf.min.mjs", "pdf.worker.min.mjs"}) {
+        const std::string embedded = std::string(root) + "/legacy/build/" + std::string(file) +
+                                     "@/huxerui-print/" + std::string(file);
+        mcpp::link_flag("--preload-file");
+        mcpp::link_flag(embedded.c_str());
+    }
+    for (const std::string_view entry : {"cmaps", "LICENSE"}) {
+        const std::string embedded = std::string(root) + "/" + std::string(entry) +
+                                     "@/huxerui-print/" + std::string(entry);
+        mcpp::link_flag("--preload-file");
+        mcpp::link_flag(embedded.c_str());
+    }
+}
+
+} // namespace
+
+int main() {
+    if (!huxerui::rules::configure({})) {
+        return 1;
+    }
+    const std::string_view os = mcpp::target_os();
+    if (os == "emscripten") {
+        configure_web();
+    } else if (os == "linux" && std::string_view(mcpp::target_env()) != "android" && !configure_linux()) {
+        return 1;
+    }
+    return 0;
+}

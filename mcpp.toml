@@ -1,0 +1,69 @@
+[package]
+name     = "Print"
+version  = "0.1.0"
+standard = "c++23"
+
+# The library's public identity. huxerui.rules derives the resource namespace from it the way the CMake
+# declaration does, so both declarations project the same library. `name`, `id`, and `namespace` are the
+# identity `huxerui platform add` gives to the platform packages it writes.
+[package.metadata.huxerui]
+library   = "HuxerUI::Print"
+resources = "resources"
+name      = "Print"
+id        = "org.huxerui.lib.print"
+namespace = "huxerui::print"
+# The headers are exported as the module `Print` too, named after the package: huxerui.rules
+# generates its interface, the [lib] path below, from the names they declare in `namespace`. Macros importers
+# need are mapped by hand in a `Print.macros` unit, modules/macros.cppm. `cpp_modules_gen = false`
+# keeps a hand-written interface instead.
+# cpp_modules_gen = true
+
+[dependencies]
+huxerui.huxerui = "0.5.5"
+
+[targets.huxerui_print]
+kind = "lib"
+
+# The module an mcpp consumer imports; a CMake consumer includes the headers.
+[lib]
+path = "modules/Print.cppm"
+
+[build]
+# huxerui.rules selects the sources and transforms composables.
+sources      = []
+include_dirs = ["include"]
+
+[target.macos.build]
+sources = ["platform/macos/src/print_macos.mm", "platform/cups/src/print_queue.cpp"]
+cxxflags = ["-fobjc-arc"]
+
+[target.macos.runtime]
+frameworks = ["AppKit", "ApplicationServices", "CoreGraphics", "ImageIO", "PDFKit"]
+libraries = ["cups"]
+
+[target.'cfg(os = "ios")'.build]
+sources = ["platform/ios/src/print_ios.mm"]
+cxxflags = ["-fobjc-arc"]
+
+[target.'cfg(os = "ios")'.runtime]
+frameworks = ["CoreGraphics", "ImageIO", "UIKit"]
+
+[target.windows.build]
+sources = ["platform/windows/src/print_windows.cpp"]
+defines = ["UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN", "WINVER=0x0A00", "_WIN32_WINNT=0x0A00"]
+
+[target.windows.runtime]
+libraries = ["comdlg32", "gdi32", "ole32", "windowscodecs", "windowsapp", "winspool"]
+
+[target.'cfg(env = "android")'.build]
+sources = ["platform/android/src/main/cpp/print_android.cpp"]
+
+[target.'cfg(os = "emscripten")'.build]
+sources = ["platform/web/src/print_web.cpp"]
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.build]
+sources = ["platform/linux/src/print_linux.cpp", "platform/cups/src/print_queue.cpp"]
+defines = ["HUXERUI_PRINT_PLATFORM_BACKEND"]
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.runtime]
+libraries = ["cups"]

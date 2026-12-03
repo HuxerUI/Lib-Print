@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Print Preview
+Exec=example_print
+Icon=example_print
+Categories=Utility;
+Terminal=false
