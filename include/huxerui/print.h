@@ -1,20 +1,23 @@
 #pragma once
 
 /// @file
-/// @brief System printing for existing PDF, PNG, and JPEG files.
+/// @brief System printing for files, application-drawn pages, and bitmaps.
 ///
 /// Include <huxerui/print.h> and link HuxerUI::Print, or use `import Print;` with mcpp.
 /// Register Install() in AppOptions::application_hooks, then acquire PrintService with UseService().
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <huxerui/app.h>
+#include <huxerui/bitmap.h>
 #include <huxerui/file.h>
 #include <huxerui/geometry.h>
+#include <huxerui/paint.h>
 
 namespace huxerui::print {
 
@@ -116,17 +119,46 @@ struct PrintSettings {
   std::optional<ColorMode> color;
 };
 
-/// @brief Options for printing an existing file.
+/// @brief Options for a print request.
 struct PrintOptions {
   /// Empty selects every page. Overlapping ranges are merged and pages are printed in source order.
-  /// Ranges are checked against the source document before submission.
+  /// Ranges are checked after the source page count is known, including after application pagination.
   std::vector<PageRange> pages{};
-  /// Placement and scaling of each source page on the paper.
+  /// Placement of fixed-size file and bitmap pages. Leave this at Fit for a PrintableDocument,
+  /// whose painters draw directly in the resolved paper coordinates.
   Scaling scaling = Scaling::Fit;
   /// Destination preferences and application margins.
   PrintSettings settings{};
   /// UTF-8 job title. An empty title uses the file name or a platform default.
   std::string title{};
+};
+
+/// @brief Paper and content bounds for one pagination pass, in points (1/72 inch).
+struct PageGeometry {
+  /// Width and height of the sheet after applying orientation.
+  Size paper_size;
+  /// Content rectangle measured from the sheet's top-left corner, after applying document margins
+  /// and any printable bounds reported by the destination.
+  Rect printable_area;
+  /// Orientation applied to the sheet.
+  Orientation orientation = Orientation::Portrait;
+};
+
+/// @brief Draws one page on the application thread in the paper's top-left coordinate space.
+///
+/// Draw in points with positive Y down. Lib-Print clips drawing to PageGeometry::printable_area
+/// and finishes the recording. Balance any clips and transforms pushed by the callback and use
+/// the PaintContext only during the call. Only selected pages are painted.
+using PagePainter = std::function<void(PaintContext&)>;
+
+/// @brief An application-owned source that paginates and draws against the resolved paper geometry.
+///
+/// Selected pages are rendered and encoded one at a time. The encoded pages for one request are limited to 256 MiB.
+struct PrintableDocument {
+  /// Returns one painter for each page, in document order, or a diagnostic failure.
+  /// Called on the application thread when the backend can resolve the page geometry. Own the data
+  /// captured by the paginator and its painters so they can use the same snapshot after the caller returns.
+  std::function<PrintResult<std::vector<PagePainter>>(PageGeometry)> paginate;
 };
 
 /// @brief Operations the current backend can offer, independent of a particular printer.
@@ -239,7 +271,8 @@ struct Submission {
 /// Start and await operations in a HuxerUI TaskScope on the application thread. Use the originating
 /// window's task scope to present a system dialog. Input files are read into one immutable snapshot per
 /// request, up to 256 MiB. Supported source encodings depend on the backend. Task cancellation suppresses
-/// result delivery. Cancel accepted jobs through PrintJob when available.
+/// result delivery. Application-drawn documents can be cancelled between pages. Cancel accepted jobs
+/// through PrintJob when available.
 /// @code{.cpp}
 /// Task<PrintResult<Submission>> PrintSelected(WindowHandle owner, FileReference pdf) {
 ///   auto printing = UseService<PrintService>();
@@ -265,6 +298,16 @@ public:
   /// @param options Page ranges, scaling, document margins, and destination preferences.
   /// @return A lazy task yielding the observable outcome or a diagnostic failure.
   Task<PrintResult<Submission>> ShowDialogAsync(WindowHandle owner, FileReference file,
+      PrintOptions options = {}) const;
+
+  /// @brief Presents system printing for an application-drawn document.
+  /// Backends that prepare pages before showing the system UI use the requested or default paper geometry.
+  ///
+  /// @param owner Originating window for presentation.
+  /// @param document Paginator and owned data for drawing the selected pages.
+  /// @param options Page ranges, document margins, and destination preferences. Leave scaling at Fit.
+  /// @return A lazy task yielding the observable outcome or a diagnostic failure.
+  Task<PrintResult<Submission>> ShowDialogAsync(WindowHandle owner, PrintableDocument document,
       PrintOptions options = {}) const;
 
   /// @brief Lists destinations visible to the application.
@@ -294,6 +337,23 @@ public:
   /// @param options Page ranges, scaling, document margins, and required destination settings.
   /// @return A lazy task yielding the observable outcome or a diagnostic failure.
   Task<PrintResult<Submission>> SubmitAsync(Printer printer, FileReference file, PrintOptions options = {}) const;
+
+  /// @brief Paginates and submits an application-drawn document without showing a print dialog.
+  /// @param printer Destination acquired from this service.
+  /// @param document Paginator and owned data for drawing the selected pages.
+  /// @param options Page ranges, document margins, and required destination settings. Leave scaling at Fit.
+  /// @return A lazy task yielding the observable outcome or a diagnostic failure.
+  Task<PrintResult<Submission>> SubmitAsync(Printer printer, PrintableDocument document, PrintOptions options = {}) const;
+
+  /// @brief Submits an in-memory bitmap as one page without showing a print dialog.
+  /// @param printer Destination acquired from this service.
+  /// @param bitmap Source pixels, retained by the returned task.
+  /// @param options Page selection, placement, document margins, and required destination settings.
+  /// @param physical_size Width and height in points. Required for ActualSize. Fit uses the pixel
+  /// aspect ratio when no physical size is supplied.
+  /// @return A lazy task yielding the observable outcome or a diagnostic failure.
+  Task<PrintResult<Submission>> SubmitAsync(Printer printer, Bitmap bitmap, PrintOptions options = {},
+      std::optional<Size> physical_size = {}) const;
 
 private:
   struct Impl;

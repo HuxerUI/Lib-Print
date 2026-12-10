@@ -2,6 +2,7 @@
 
 #include <huxerui/android/platform_registry.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace huxerui::print::detail {
@@ -9,6 +10,7 @@ namespace {
 
 constexpr char window_module[] = "huxerui.print.android.window";
 constexpr char app_module[] = "huxerui.print.android.app";
+constexpr int raster_pages_format = 3;
 using Payload = PlatformPayload;
 using Reply = PrintResult<Payload>;
 using Outcome = PrintResult<Submission>;
@@ -40,7 +42,7 @@ Task<Reply> Invoke(PlatformChannel channel, std::string method, Payload args = {
   });
 }
 
-Payload Request(const Document& document) {
+Payload Request(Document& document) {
   Payload::List pages;
   for (const auto& range : document.options.pages) {
     constexpr auto limit = static_cast<std::size_t>(INT32_MAX);
@@ -50,14 +52,34 @@ Payload Request(const Document& document) {
   const auto& settings = document.options.settings;
   const auto margins = settings.margins.value_or(Margins{});
   Payload::Object args{{"title", document.options.title},
-      {"source", Payload(BufferReference(*document.bytes, document.bytes))},
-      {"format", static_cast<int>(document.format)}, {"actual", document.options.scaling == Scaling::ActualSize},
+      {"actual", document.options.scaling == Scaling::ActualSize},
       {"pages", Payload(std::move(pages))}, {"left", margins.left}, {"top", margins.top},
       {"right", margins.right}, {"bottom", margins.bottom}};
-  if (document.format != FileFormat::Pdf) {
-    const auto dpi = ImageDpi(document);
-    args.emplace("dpiX", dpi.width);
-    args.emplace("dpiY", dpi.height);
+  if (auto* raster = std::get_if<RasterPages>(&document.source)) {
+    Payload::List ends;
+    for (const auto end : raster->page_ends) {
+      ends.emplace_back(static_cast<std::int64_t>(end));
+    }
+    args.emplace("format", raster_pages_format);
+    args.emplace("rasterPageEnds", Payload(std::move(ends)));
+    args.emplace("rasterWidth", raster->target.width);
+    args.emplace("rasterHeight", raster->target.height);
+    args.emplace("source", Payload(BufferReference(*raster->bytes, raster->bytes)));
+    raster->bytes.reset();
+    if (!settings.paper_size) {
+      args.emplace("width", std::min(raster->target.width, raster->target.height));
+      args.emplace("height", std::max(raster->target.width, raster->target.height));
+    }
+  } else {
+    auto& file = std::get<FileSnapshot>(document.source);
+    args.emplace("format", static_cast<int>(file.format));
+    if (file.format != FileFormat::Pdf) {
+      const auto dpi = ImageDpi(file);
+      args.emplace("dpiX", dpi.width);
+      args.emplace("dpiY", dpi.height);
+    }
+    args.emplace("source", Payload(BufferReference(*file.bytes, file.bytes)));
+    file.bytes.reset();
   }
   if (settings.paper_size) {
     args.emplace("width", settings.paper_size->width);
@@ -91,9 +113,21 @@ Task<PrintResult<void>> CancelJob(std::string id) {
 }
 
 Task<Outcome> Print(WindowHandle owner, Document document) {
+  if (!std::holds_alternative<FileSnapshot>(document.source)) {
+    const auto geometry = RequestedGeometry(document.options.settings);
+    if (!geometry.Succeeded()) {
+      co_return Outcome::Failure(geometry.Error());
+    }
+    auto prepared = co_await PrepareRasterPages(document, geometry.Value());
+    if (!prepared.Succeeded()) {
+      co_return Outcome::Failure(std::move(prepared).Error());
+    }
+    if (!owner.IsOpen()) {
+      co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
+    }
+  }
   ChannelLifetime window{OpenPlatformModule<PlatformChannel>(window_module)};
   auto request = Request(document);
-  document.bytes.reset();
   auto started = co_await Invoke(window.channel, "start", std::move(request));
   if (!started.Succeeded()) {
     co_return Outcome::Failure(std::move(started).Error());

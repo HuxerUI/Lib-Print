@@ -3,23 +3,40 @@
 #include <huxerui/print.h>
 
 #include <functional>
+#include <span>
 #include <stop_token>
 #include <string_view>
+#include <variant>
 
 namespace huxerui::print::detail {
 
 enum class FileFormat { Pdf, Png, Jpeg };
 
-struct PageGeometry {
-  Size paper_size;
-  Rect printable_area;
-  Orientation orientation;
+struct FileSnapshot {
+  std::shared_ptr<const Bytes> bytes;
+  FileFormat format;
+};
+
+struct BitmapSource {
+  Bitmap bitmap;
+  std::optional<Size> physical_size;
+};
+
+struct RasterPages {
+  // Pack the PNG pages into one shared buffer for native decoders and the Android transport.
+  std::shared_ptr<const Bytes> bytes;
+  std::vector<std::size_t> page_ends;
+  Rect target;
+
+  std::span<const std::byte> Page(std::size_t index) const {
+    const auto begin = index == 0 ? 0 : page_ends[index - 1];
+    return std::span<const std::byte>(*bytes).subspan(begin, page_ends[index] - begin);
+  }
 };
 
 struct Document {
   PrintOptions options;
-  std::shared_ptr<const Bytes> bytes;
-  FileFormat format = FileFormat::Pdf;
+  std::variant<FileSnapshot, PrintableDocument, BitmapSource, RasterPages> source;
   std::shared_ptr<void> dialog_lease;
 };
 
@@ -56,10 +73,12 @@ private:
 };
 
 std::shared_ptr<Backend> CreateBackend();
-Size ImageDpi(const Document& document);
+Size ImageDpi(const FileSnapshot& file);
 PrintResult<PageGeometry> ResolveGeometry(Size paper_size, Rect imageable_area, Orientation orientation,
                                           const std::optional<Margins>& margins);
+PrintResult<PageGeometry> RequestedGeometry(const PrintSettings& settings);
 PrintResult<std::vector<std::size_t>> SelectPages(std::size_t page_count, std::vector<PageRange> ranges);
 Rect PlacePage(Size source, Rect area, Scaling scaling);
+Task<PrintResult<void>> PrepareRasterPages(Document& document, PageGeometry geometry);
 
 } // namespace huxerui::print::detail

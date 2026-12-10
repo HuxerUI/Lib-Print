@@ -133,12 +133,60 @@ void Clip(cairo_t* context, Rect area) {
   cairo_clip(context);
 }
 
+PrintResult<std::shared_ptr<GdkPixbuf>> DecodeImage(GBytes* input) {
+  const auto stream = OwnObject(g_memory_input_stream_new_from_bytes(input));
+  GError* raw = nullptr;
+  auto image = OwnObject(gdk_pixbuf_new_from_stream(stream.get(), nullptr, &raw));
+  const std::unique_ptr<GError, decltype(&g_error_free)> error(raw, g_error_free);
+  if (!image) {
+    return Failure<std::shared_ptr<GdkPixbuf>>(PrintErrorCode::InvalidDocument,
+        Diagnostic(raw, "The source image could not be decoded"));
+  }
+  return PrintResult<std::shared_ptr<GdkPixbuf>>::Success(std::move(image));
+}
+
+PrintResult<void> DrawImage(cairo_t* context, GdkPixbuf* image, Rect clip, Rect target) {
+  const auto width = gdk_pixbuf_get_width(image);
+  const auto height = gdk_pixbuf_get_height(image);
+  const auto pixels = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>(
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height), cairo_surface_destroy);
+  if (cairo_surface_status(pixels.get()) != CAIRO_STATUS_SUCCESS) {
+    return Failure<void>(PrintErrorCode::RenderFailed, "Could not allocate a print image surface");
+  }
+  const auto* input = gdk_pixbuf_read_pixels(image);
+  const auto row_stride = gdk_pixbuf_get_rowstride(image);
+  const auto channels = gdk_pixbuf_get_n_channels(image);
+  auto* output = cairo_image_surface_get_data(pixels.get());
+  const auto output_stride = cairo_image_surface_get_stride(pixels.get());
+  for (int y = 0; y < height; ++y) {
+    const auto* input_row = input + y * row_stride;
+    auto* result = reinterpret_cast<std::uint32_t*>(output + y * output_stride);
+    for (int x = 0; x < width; ++x, input_row += channels) {
+      const unsigned alpha = channels == 4 ? input_row[3] : 255;
+      const auto premultiply = [alpha](unsigned channel) { return (channel * alpha + 127) / 255; };
+      result[x] = (alpha << 24) | (premultiply(input_row[0]) << 16) |
+                  (premultiply(input_row[1]) << 8) | premultiply(input_row[2]);
+    }
+  }
+  cairo_surface_mark_dirty(pixels.get());
+  cairo_save(context);
+  Clip(context, clip);
+  cairo_translate(context, target.x, target.y);
+  cairo_scale(context, target.width / width, target.height / height);
+  cairo_set_source_surface(context, pixels.get(), 0, 0);
+  cairo_paint(context);
+  cairo_restore(context);
+  cairo_show_page(context);
+  return PrintResult<void>::Success();
+}
+
 PrintResult<void> RenderFile(std::stop_token stop, const Document& document, const PageGeometry& geometry,
                             cairo_t* context) {
+  const auto& file = std::get<FileSnapshot>(document.source);
   const auto input = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>(
-      g_bytes_new_static(document.bytes->data(), document.bytes->size()), g_bytes_unref);
-  GError* raw = nullptr;
-  if (document.format == FileFormat::Pdf) {
+      g_bytes_new_static(file.bytes->data(), file.bytes->size()), g_bytes_unref);
+  if (file.format == FileFormat::Pdf) {
+    GError* raw = nullptr;
     const auto pdf = OwnObject(poppler_document_new_from_bytes(input.get(), nullptr, &raw));
     const std::unique_ptr<GError, decltype(&g_error_free)> error(raw, g_error_free);
     if (!pdf || (poppler_document_get_permissions(pdf.get()) & POPPLER_PERMISSIONS_OK_TO_PRINT) == 0) {
@@ -176,49 +224,42 @@ PrintResult<void> RenderFile(std::stop_token stop, const Document& document, con
     if (!range.Succeeded()) {
       return PrintResult<void>::Failure(range.Error());
     }
-    const auto stream = OwnObject(g_memory_input_stream_new_from_bytes(input.get()));
-    const auto image = OwnObject(gdk_pixbuf_new_from_stream(stream.get(), nullptr, &raw));
-    const std::unique_ptr<GError, decltype(&g_error_free)> error(raw, g_error_free);
-    if (!image) {
-      return Failure<void>(PrintErrorCode::InvalidDocument, Diagnostic(raw, "The source image could not be decoded"));
+    const auto decoded = DecodeImage(input.get());
+    if (!decoded.Succeeded()) {
+      return PrintResult<void>::Failure(decoded.Error());
     }
+    auto* image = decoded.Value().get();
     const auto dpi = [&](const char* key) {
-      const auto text = gdk_pixbuf_get_option(image.get(), key);
+      const auto text = gdk_pixbuf_get_option(image, key);
       const auto value = text ? g_ascii_strtod(text, nullptr) : 0;
       return value > 0 && std::isfinite(value) ? value : 96.0;
     };
-    const auto width = gdk_pixbuf_get_width(image.get());
-    const auto height = gdk_pixbuf_get_height(image.get());
+    const auto width = gdk_pixbuf_get_width(image);
+    const auto height = gdk_pixbuf_get_height(image);
     const auto target = PlacePage({static_cast<float>(width * 72.0 / dpi("x-dpi")),
                                    static_cast<float>(height * 72.0 / dpi("y-dpi"))},
                                   geometry.printable_area, document.options.scaling);
-    cairo_save(context);
-    Clip(context, geometry.printable_area);
-    cairo_translate(context, target.x, target.y);
-    cairo_scale(context, target.width / width, target.height / height);
-    const auto pixels = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>(
-        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height), cairo_surface_destroy);
-    if (cairo_surface_status(pixels.get()) != CAIRO_STATUS_SUCCESS) {
-      cairo_restore(context);
-      return Failure<void>(PrintErrorCode::RenderFailed, "Could not allocate a print image surface");
+    return DrawImage(context, image, geometry.printable_area, target);
+  }
+  return PrintResult<void>::Success();
+}
+
+PrintResult<void> RenderRasterPages(std::stop_token stop, const RasterPages& pages, Rect clip, cairo_t* context) {
+  for (std::size_t index = 0; index < pages.page_ends.size(); ++index) {
+    if (stop.stop_requested()) {
+      return Failure<void>(PrintErrorCode::Cancelled, "PDF preparation stopped");
     }
-    const auto channels = gdk_pixbuf_get_n_channels(image.get());
-    for (int y = 0; y < height; ++y) {
-      const auto* input_row = gdk_pixbuf_read_pixels(image.get()) + y * gdk_pixbuf_get_rowstride(image.get());
-      auto* result = reinterpret_cast<std::uint32_t*>(
-          cairo_image_surface_get_data(pixels.get()) + y * cairo_image_surface_get_stride(pixels.get()));
-      for (int x = 0; x < width; ++x, input_row += channels) {
-        const unsigned alpha = channels == 4 ? input_row[3] : 255;
-        const auto premultiply = [alpha](unsigned channel) { return (channel * alpha + 127) / 255; };
-        result[x] = (alpha << 24) | (premultiply(input_row[0]) << 16) |
-                    (premultiply(input_row[1]) << 8) | premultiply(input_row[2]);
-      }
+    const auto page = pages.Page(index);
+    const auto input = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>(
+        g_bytes_new_static(page.data(), page.size()), g_bytes_unref);
+    const auto decoded = DecodeImage(input.get());
+    if (!decoded.Succeeded()) {
+      return Failure<void>(PrintErrorCode::RenderFailed, decoded.Error().message);
     }
-    cairo_surface_mark_dirty(pixels.get());
-    cairo_set_source_surface(context, pixels.get(), 0, 0);
-    cairo_paint(context);
-    cairo_restore(context);
-    cairo_show_page(context);
+    auto drawn = DrawImage(context, decoded.Value().get(), clip, pages.target);
+    if (!drawn.Succeeded()) {
+      return drawn;
+    }
   }
   return PrintResult<void>::Success();
 }
@@ -229,7 +270,9 @@ PrintResult<Bytes> RenderPdf(std::stop_token stop, Document document, PageGeomet
       cairo_pdf_surface_create_for_stream(AppendPdf, &bytes, geometry.paper_size.width, geometry.paper_size.height),
       cairo_surface_destroy);
   const auto context = std::unique_ptr<cairo_t, decltype(&cairo_destroy)>(cairo_create(surface.get()), cairo_destroy);
-  auto rendered = RenderFile(stop, document, geometry, context.get());
+  const auto* pages = std::get_if<RasterPages>(&document.source);
+  auto rendered = pages ? RenderRasterPages(stop, *pages, geometry.printable_area, context.get())
+                        : RenderFile(stop, document, geometry, context.get());
   if (!rendered.Succeeded()) {
     return PrintResult<Bytes>::Failure(std::move(rendered).Error());
   }
@@ -241,7 +284,11 @@ PrintResult<Bytes> RenderPdf(std::stop_token stop, Document document, PageGeomet
   return PrintResult<Bytes>::Success(std::move(bytes));
 }
 
-Task<PrintResult<Bytes>> BuildPdf(const Document& document, PageGeometry geometry) {
+Task<PrintResult<Bytes>> BuildPdf(Document& document, PageGeometry geometry) {
+  auto prepared = co_await PrepareRasterPages(document, geometry);
+  if (!prepared.Succeeded()) {
+    co_return PrintResult<Bytes>::Failure(std::move(prepared).Error());
+  }
   WorkerSequence worker;
   co_return co_await worker.Run(RenderPdf, document, geometry);
 }

@@ -1,8 +1,8 @@
 # Lib-Print
 
-Lib-Print is a C++20 printing library for [HuxerUI](https://github.com/HuxerUI/HuxerUI) applications. It prints existing
-PDF, PNG, and JPEG files through the system or browser print interface and supports direct printer submission and
-job management where available. Applications link `HuxerUI::Print`.
+Lib-Print is a C++20 printing library for [HuxerUI](https://github.com/HuxerUI/HuxerUI) applications. It prints PDF,
+PNG, JPEG, and application-drawn documents through the system or browser print interface. Supported destinations
+can also accept direct submissions, including in-memory bitmaps. Applications link `HuxerUI::Print`.
 
 ## Integration
 
@@ -57,6 +57,36 @@ Task<print::PrintResult<print::Submission>> PrintExcerpt(WindowHandle owner, Fil
 The [preview application](examples/preview/src/app.cpp) demonstrates printing an entire file or a PDF page range.
 It opens the system print dialog by default and lets users select a printer for direct submission where supported.
 
+## Print application content
+
+A `PrintableDocument` supplies a paginator. It receives the paper and printable rectangle in points and returns one
+`PagePainter` per page. This example draws a single-page report heading. A longer report can use the same geometry
+to decide where each page ends.
+
+```cpp
+Task<print::PrintResult<print::Submission>> PrintReport(WindowHandle owner, std::string heading) {
+  print::PrintableDocument document{
+      .paginate = [heading = std::move(heading)](print::PageGeometry geometry) {
+        print::PagePainter page = [area = geometry.printable_area, heading](PaintContext& paint) {
+          paint.DrawText(area, heading, TextStyle{Font::System(18.0F), Color::Black()});
+        };
+        return print::PrintResult<std::vector<print::PagePainter>>::Success({std::move(page)});
+      },
+  };
+  auto printing = UseService<print::PrintService>();
+  co_return co_await printing->ShowDialogAsync(owner, std::move(document));
+}
+```
+
+Pass the same document to `SubmitAsync(printer, document)` to print directly. Use a single multi-page document to
+group output in one job, or reuse the printer for separate submissions when each document needs its own result.
+`SubmitAsync(printer, bitmap)` submits one in-memory bitmap and fits it to the printable area by default. To print
+it at a particular physical size, pass `Scaling::ActualSize` in the options and supply the width and height in
+points as the last argument.
+
+Windows, macOS, and Linux paginate with the geometry returned by the dialog or queue. Android, iOS, and Web
+prepare application-drawn pages using the requested geometry or A4 by default before opening the system UI.
+
 ## Document and job behavior
 
 - Pass a HuxerUI `File` or `FileReference`. Lib-Print snapshots the file once per request and retains the
@@ -88,8 +118,7 @@ name when using mcpp for browser PDF input.
 
 ## Roadmap
 
-Custom drawing and repagination for application-generated documents are planned once the HuxerUI SDK supports offscreen
-rendering. See the [roadmap](ROADMAP.md).
+See the [roadmap](ROADMAP.md) for future layout and output work.
 
 ## License
 

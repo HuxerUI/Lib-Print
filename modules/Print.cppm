@@ -20,6 +20,8 @@ export namespace huxerui::print {
     using huxerui::print::JobStatus;
     using huxerui::print::Margins;
     using huxerui::print::Orientation;
+    using huxerui::print::PageGeometry;
+    using huxerui::print::PagePainter;
     using huxerui::print::PageRange;
     using huxerui::print::Paper;
     using huxerui::print::PrintCapabilities;
@@ -30,6 +32,7 @@ export namespace huxerui::print {
     using huxerui::print::PrintResult;
     using huxerui::print::PrintService;
     using huxerui::print::PrintSettings;
+    using huxerui::print::PrintableDocument;
     using huxerui::print::Printer;
     using huxerui::print::PrinterCapabilities;
     using huxerui::print::Scaling;

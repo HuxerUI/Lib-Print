@@ -34,7 +34,9 @@ import org.huxerui.HuxerUIPlatformModule;
 import org.huxerui.HuxerUIView;
 import org.huxerui.PlatformPayload;
 
+import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -62,6 +64,7 @@ public final class PrintModule implements HuxerUIPlatformModule {
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService WORKER = Executors.newFixedThreadPool(2);
+    private static final int RASTER_PAGES_FORMAT = 3;
 
     private final Context context;
     private final Activity activity;
@@ -291,6 +294,9 @@ public final class PrintModule implements HuxerUIPlatformModule {
         final RectF margins;
         final float dpiX;
         final float dpiY;
+        final List<PlatformPayload> rasterPageEnds;
+        final float rasterWidth;
+        final float rasterHeight;
         int imageWidth;
         int imageHeight;
         Layout finalLayout;
@@ -309,8 +315,13 @@ public final class PrintModule implements HuxerUIPlatformModule {
             ranges = fields.get("pages").elements();
             margins = new RectF((float) fields.get("left").requireDouble(), (float) fields.get("top").requireDouble(),
                     (float) fields.get("right").requireDouble(), (float) fields.get("bottom").requireDouble());
-            dpiX = format == 0 ? 96 : (float) fields.get("dpiX").requireDouble();
-            dpiY = format == 0 ? 96 : (float) fields.get("dpiY").requireDouble();
+            final boolean hasDpi = fields.containsKey("dpiX");
+            dpiX = hasDpi ? (float) fields.get("dpiX").requireDouble() : 96;
+            dpiY = hasDpi ? (float) fields.get("dpiY").requireDouble() : 96;
+            rasterPageEnds = format == RASTER_PAGES_FORMAT ? fields.get("rasterPageEnds").elements()
+                    : Collections.emptyList();
+            rasterWidth = format == RASTER_PAGES_FORMAT ? (float) fields.get("rasterWidth").requireDouble() : 0;
+            rasterHeight = format == RASTER_PAGES_FORMAT ? (float) fields.get("rasterHeight").requireDouble() : 0;
         }
 
         @Override public void onLayout(PrintAttributes oldAttributes, PrintAttributes attributes,
@@ -354,6 +365,8 @@ public final class PrintModule implements HuxerUIPlatformModule {
                 try (PdfRenderer renderer = openPdf(file)) {
                     count = renderer.getPageCount();
                 }
+            } else if (format == RASTER_PAGES_FORMAT) {
+                count = rasterPageEnds.size();
             } else {
                 final BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
@@ -458,7 +471,7 @@ public final class PrintModule implements HuxerUIPlatformModule {
         private List<PageRange> writePages(Layout current, PageRange[] requested, List<Integer> filePages,
                 CancellationSignal signal, FileOutputStream output) throws Exception {
             final File file = sourceFile();
-            final Bitmap image = format != 0 ? decodeImage(file) : null;
+            final Bitmap image = format != 0 && format != RASTER_PAGES_FORMAT ? decodeImage(file) : null;
             final List<PageRange> written = new ArrayList<>();
             final PdfDocument document = new PdfDocument();
             try (PdfRenderer pdf = format == 0 ? openPdf(file) : null) {
@@ -493,6 +506,8 @@ public final class PrintModule implements HuxerUIPlatformModule {
                             try (PdfRenderer.Page sourcePage = pdf.openPage(filePages.get(index))) {
                                 drawPdf(page.getCanvas(), current, sourcePage);
                             }
+                        } else if (format == RASTER_PAGES_FORMAT) {
+                            drawRasterPage(page.getCanvas(), current, file, filePages.get(index));
                         } else if (image != null) {
                             final RectF target = target(current, imageWidth * 72.0f / dpiX, imageHeight * 72.0f / dpiY);
                             clip(page.getCanvas(), current);
@@ -529,11 +544,37 @@ public final class PrintModule implements HuxerUIPlatformModule {
             }
         }
 
-        private RectF target(Layout current, float width, float height) {
-            final RectF area = new RectF(Math.max(current.area.left, margins.left),
-                    Math.max(current.area.top, margins.top), Math.min(current.area.right, current.width - margins.right),
-                    Math.min(current.area.bottom, current.height - margins.bottom));
+        private void drawRasterPage(Canvas canvas, Layout layout, File file, int index) throws IOException {
+            final long offset = index == 0 ? 0 : rasterPageEnds.get(index - 1).requireInt64();
+            try (FileInputStream input = new FileInputStream(file)) {
+                input.getChannel().position(offset);
+                try (BufferedInputStream stream = new BufferedInputStream(input)) {
+                    final Bitmap bitmap = BitmapFactory.decodeStream(stream);
+                    if (bitmap == null) throw new IOException("Could not decode a rendered print page");
+                    try {
+                        // The prepared sheet keeps its physical size if the system UI changes paper.
+                        final float x = (layout.width - rasterWidth) / 2;
+                        final float y = (layout.height - rasterHeight) / 2;
+                        clip(canvas, layout);
+                        canvas.drawBitmap(bitmap, null, new RectF(x, y, x + rasterWidth, y + rasterHeight),
+                                new Paint(Paint.FILTER_BITMAP_FLAG));
+                    } finally {
+                        bitmap.recycle();
+                    }
+                }
+            }
+        }
+
+        private RectF printableArea(Layout layout) {
+            final RectF area = new RectF(Math.max(layout.area.left, margins.left),
+                    Math.max(layout.area.top, margins.top), Math.min(layout.area.right, layout.width - margins.right),
+                    Math.min(layout.area.bottom, layout.height - margins.bottom));
             if (area.isEmpty()) throw new IllegalArgumentException("The page has no printable area");
+            return area;
+        }
+
+        private RectF target(Layout current, float width, float height) {
+            final RectF area = printableArea(current);
             final float scale = actual ? 1 : Math.min(area.width() / width, area.height() / height);
             final float x = area.centerX() - width * scale / 2;
             final float y = area.centerY() - height * scale / 2;
@@ -541,9 +582,7 @@ public final class PrintModule implements HuxerUIPlatformModule {
         }
 
         private void clip(Canvas canvas, Layout layout) {
-            canvas.clipRect(Math.max(layout.area.left, margins.left), Math.max(layout.area.top, margins.top),
-                    Math.min(layout.area.right, layout.width - margins.right),
-                    Math.min(layout.area.bottom, layout.height - margins.bottom));
+            canvas.clipRect(printableArea(layout));
         }
 
         private void drawPdf(Canvas canvas, Layout layout, PdfRenderer.Page sourcePage) {

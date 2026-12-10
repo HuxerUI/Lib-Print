@@ -1,13 +1,13 @@
 # Lib-Print Roadmap
 
-## Current release
+## Current scope
 
-Print existing PDF, PNG, and JPEG files supplied through HuxerUI's `File` or `FileReference`. The library handles page selection, placement on paper, system print presentation, and direct submission or job management where the platform provides them.
+- Print PDF, PNG, and JPEG files supplied through HuxerUI's `File` or `FileReference`.
+- Paginate and draw application documents using the SDK's offscreen renderer. Applications receive the paper and printable rectangle and supply one painter per page.
+- Use the system print dialog or submit directly to a selected printer where supported. Reuse that printer for batch submissions, and submit single-page bitmaps directly from memory.
 
-## Application-generated documents
+## Future layout and output
 
-Add custom page drawing and pagination after the HuxerUI SDK provides a supported offscreen text layout and paint replay capability. This will cover documents such as reports, invoices, and tables drawn from application data.
-
-- Pass the selected paper size, orientation, and printable area to the paginator so applications can lay out content again when those settings change.
-- Use the same document and layout snapshot for preview and output.
-- Use the SDK's threading and resource ownership contract to keep large documents responsive and support cancellation during preparation.
+- Repaginate during native print setup on platforms that report changes to the selected paper and printable area.
+- Reuse the same pagination result for application preview and print output.
+- Preserve vectors and text when a PDF-capable drawing target is available.

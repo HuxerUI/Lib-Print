@@ -85,6 +85,15 @@ void DrawImage(CGContextRef context, CGImageRef image, Rect destination) {
   CGContextRestoreGState(context);
 }
 
+void DrawImagePage(CGContextRef context, CGImageRef image, const PageGeometry& geometry, Rect target) {
+  CGPDFContextBeginPage(context, nullptr);
+  CGContextTranslateCTM(context, 0, geometry.paper_size.height);
+  CGContextScaleCTM(context, 1, -1);
+  CGContextClipToRect(context, QuartzRect(geometry.printable_area));
+  DrawImage(context, image, target);
+  CGPDFContextEndPage(context);
+}
+
 Size ImageSize(CGImageSourceRef source, CGImageRef image) {
   const CF<CFDictionaryRef> properties(CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr));
   const auto dpi = [&](CFStringRef key) {
@@ -139,8 +148,23 @@ PrintResult<Bytes> RenderPdf(std::stop_token stop, Document document, PageGeomet
     if (!context) {
       return Failure<Bytes>(PrintErrorCode::RenderFailed, "Could not create a PDF drawing context");
     }
-    const auto data = Data(*document.bytes);
-    if (document.format == FileFormat::Pdf) {
+    if (const auto* pages = std::get_if<RasterPages>(&document.source)) {
+      for (std::size_t index = 0; index < pages->page_ends.size(); ++index) {
+        if (stop.stop_requested()) {
+          return Failure<Bytes>(PrintErrorCode::Cancelled, "PDF encoding stopped");
+        }
+        const auto source = OpenImage(pages->Page(index));
+        const CF<CGImageRef> image(source ? CGImageSourceCreateImageAtIndex(source.get(), 0, nullptr) : nullptr);
+        if (!image) {
+          return Failure<Bytes>(PrintErrorCode::RenderFailed, "Could not open a rendered print page");
+        }
+        DrawImagePage(context, image.get(), geometry, pages->target);
+      }
+      return output.Finish();
+    }
+    const auto& file = std::get<FileSnapshot>(document.source);
+    if (file.format == FileFormat::Pdf) {
+      const auto data = Data(*file.bytes);
       const CF<CGDataProviderRef> provider(CGDataProviderCreateWithCFData(data.get()));
       const CF<CGPDFDocumentRef> pdf(CGPDFDocumentCreateWithProvider(provider.get()));
       if (!pdf || !CGPDFDocumentIsUnlocked(pdf.get()) || !CGPDFDocumentAllowsPrinting(pdf.get())) {
@@ -181,25 +205,24 @@ PrintResult<Bytes> RenderPdf(std::stop_token stop, Document document, PageGeomet
       if (!pages.Succeeded()) {
         return PrintResult<Bytes>::Failure(pages.Error());
       }
-      const auto source = OpenImage(*document.bytes);
+      const auto source = OpenImage(*file.bytes);
       const CF<CGImageRef> image(source ? CGImageSourceCreateImageAtIndex(source.get(), 0, nullptr) : nullptr);
       if (!image) {
         return Failure<Bytes>(PrintErrorCode::InvalidDocument, "The source image could not be decoded");
       }
       const auto size = ImageSize(source.get(), image.get());
       const auto target = PlacePage(size, geometry.printable_area, document.options.scaling);
-      CGPDFContextBeginPage(context, nullptr);
-      CGContextTranslateCTM(context, 0, geometry.paper_size.height);
-      CGContextScaleCTM(context, 1, -1);
-      CGContextClipToRect(context, QuartzRect(geometry.printable_area));
-      DrawImage(context, image.get(), target);
-      CGPDFContextEndPage(context);
+      DrawImagePage(context, image.get(), geometry, target);
     }
     return output.Finish();
   }
 }
 
-Task<PrintResult<Bytes>> BuildPdfAsync(const Document& document, PageGeometry geometry) {
+Task<PrintResult<Bytes>> BuildPdfAsync(Document& document, PageGeometry geometry) {
+  auto prepared = co_await PrepareRasterPages(document, geometry);
+  if (!prepared.Succeeded()) {
+    co_return PrintResult<Bytes>::Failure(std::move(prepared).Error());
+  }
   WorkerSequence worker;
   co_return co_await worker.Run(RenderPdf, document, geometry);
 }

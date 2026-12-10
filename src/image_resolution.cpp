@@ -121,13 +121,13 @@ std::optional<Size> JpegDpi(std::string_view bytes) {
 
 } // namespace
 
-Size ImageDpi(const Document& document) {
-  const std::string_view bytes(reinterpret_cast<const char*>(document.bytes->data()), document.bytes->size());
+Size ImageDpi(const FileSnapshot& file) {
+  const std::string_view bytes(reinterpret_cast<const char*>(file.bytes->data()), file.bytes->size());
   constexpr Size fallback{96.0F, 96.0F};
-  if (document.format == FileFormat::Png && bytes.starts_with("\x89PNG\r\n\x1a\n")) {
+  if (file.format == FileFormat::Png && bytes.starts_with("\x89PNG\r\n\x1a\n")) {
     return PngDpi(bytes).value_or(fallback);
   }
-  if (document.format == FileFormat::Jpeg && bytes.starts_with("\xff\xd8")) {
+  if (file.format == FileFormat::Jpeg && bytes.starts_with("\xff\xd8")) {
     return JpegDpi(bytes).value_or(fallback);
   }
   return fallback;

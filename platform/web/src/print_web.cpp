@@ -91,7 +91,7 @@ EM_JS(void, OpenFrame, (unsigned id, const char* document_html, int length, cons
       if (!blob) throw new Error("Could not encode the printable PDF page");
       const url = URL.createObjectURL(blob);
       request.urls.push(url);
-      markup.push('<section class="pdf-sheet"><div style="position:absolute;overflow:hidden;left:' + x +
+      markup.push('<section class="print-sheet"><div style="position:absolute;overflow:hidden;left:' + x +
           'pt;top:' + y + 'pt;width:' + w + 'pt;height:' + h + 'pt"><img style="position:absolute;left:' +
           (w - width) / 2 + 'pt;top:' + (h - height) / 2 + 'pt;width:' + width + 'pt;height:' + height +
           'pt" src="' + url + '"></div></section>');
@@ -225,9 +225,10 @@ PrintResult<std::string> PrepareWebImage(const Document& document, PageGeometry 
   if (!pages.Succeeded()) {
     return PrintResult<std::string>::Failure(pages.Error());
   }
+  const auto& file = std::get<FileSnapshot>(document.source);
   ImageAsset image;
   try {
-    image = ImageAsset::CopyEncoded(*document.bytes);
+    image = ImageAsset::CopyEncoded(*file.bytes);
   } catch (const std::exception& error) {
     return Failure<std::string>(PrintErrorCode::InvalidDocument, error.what());
   }
@@ -235,7 +236,7 @@ PrintResult<std::string> PrepareWebImage(const Document& document, PageGeometry 
       << geometry.paper_size.width << "pt\" height=\"" << geometry.paper_size.height
       << "pt\" viewBox=\"0 0 " << geometry.paper_size.width << ' ' << geometry.paper_size.height << "\">";
   const auto size = image.IntrinsicSize();
-  const auto dpi = ImageDpi(document);
+  const auto dpi = ImageDpi(file);
   const auto target = PlacePage({size.width * 72.0F / dpi.width, size.height * 72.0F / dpi.height},
                                 geometry.printable_area, document.options.scaling);
   out << "<defs><clipPath id=\"image-area\"><rect";
@@ -244,6 +245,24 @@ PrintResult<std::string> PrepareWebImage(const Document& document, PageGeometry 
   SvgRectAttributes(out, target);
   out << " href=\"data:" << image.MimeType() << ";base64," << Base64(image.EncodedBytes()) << "\"/></svg>";
   return PrintResult<std::string>::Success(std::move(out).str());
+}
+
+void BeginSheets(std::ostream& out, std::string_view title, Size paper) {
+  out << "<!doctype html><meta charset=\"utf-8\"><title>" << EscapeMarkup(title)
+      << "</title><style>@page{margin:0;size:" << paper.width << "pt " << paper.height
+      << "pt}html,body{margin:0}.print-sheet{position:relative;overflow:hidden;break-after:page;width:" << paper.width
+      << "pt;height:" << paper.height << "pt}.print-sheet:last-child{break-after:auto}</style>";
+}
+
+std::string RasterMarkup(std::string_view title, const RasterPages& pages, Size paper) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  BeginSheets(out, title, paper);
+  for (std::size_t index = 0; index < pages.page_ends.size(); ++index) {
+    out << "<section class=\"print-sheet\"><img alt=\"\" style=\"display:block;width:100%;height:100%\""
+        << " src=\"data:image/png;base64," << Base64(pages.Page(index)) << "\"></section>";
+  }
+  return std::move(out).str();
 }
 
 Task<Outcome> OpenPrintFlow(std::string html, std::shared_ptr<const Bytes> pdf, const PrintOptions& options,
@@ -278,25 +297,28 @@ public:
   }
 
   Task<Outcome> ShowAsync(WindowHandle owner, Document document) override {
-    const auto& settings = document.options.settings;
-    auto paper = settings.paper_size.value_or(Size{595.28F, 841.89F});
-    const auto orientation = settings.orientation.value_or(Orientation::Portrait);
-    if (orientation == Orientation::Landscape) {
-      std::swap(paper.width, paper.height);
-    }
-    const auto geometry = ResolveGeometry(paper, {0, 0, paper.width, paper.height}, orientation, settings.margins);
+    const auto geometry = RequestedGeometry(document.options.settings);
     if (!geometry.Succeeded()) {
       co_return Outcome::Failure(geometry.Error());
     }
-    if (document.format == FileFormat::Pdf) {
+    auto prepared = co_await PrepareRasterPages(document, geometry.Value());
+    if (!prepared.Succeeded()) {
+      co_return Outcome::Failure(std::move(prepared).Error());
+    }
+    if (!owner.IsOpen()) {
+      co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
+    }
+    if (const auto* pages = std::get_if<RasterPages>(&document.source)) {
+      co_return co_await OpenPrintFlow(RasterMarkup(document.options.title, *pages, geometry.Value().paper_size),
+                                       {}, document.options, geometry.Value());
+    }
+    const auto& file = std::get<FileSnapshot>(document.source);
+    if (file.format == FileFormat::Pdf) {
 #if defined(HUXERUI_PRINT_HAVE_PDFJS)
       std::ostringstream markup;
       markup.imbue(std::locale::classic());
-      markup << "<!doctype html><meta charset=\"utf-8\"><title>" << EscapeMarkup(document.options.title)
-             << "</title><style>@page{margin:0;size:" << paper.width << "pt " << paper.height
-             << "pt}html,body{margin:0}.pdf-sheet{position:relative;break-after:page;width:" << paper.width
-             << "pt;height:" << paper.height << "pt}.pdf-sheet:last-child{break-after:auto}</style>";
-      co_return co_await OpenPrintFlow(std::move(markup).str(), document.bytes, document.options, geometry.Value());
+      BeginSheets(markup, document.options.title, geometry.Value().paper_size);
+      co_return co_await OpenPrintFlow(std::move(markup).str(), file.bytes, document.options, geometry.Value());
 #else
       co_return Failure<Submission>(PrintErrorCode::UnsupportedFormat, "This web build does not include PDF.js");
 #endif
@@ -304,9 +326,6 @@ public:
     auto html = PrepareWebImage(document, geometry.Value());
     if (!html.Succeeded()) {
       co_return Outcome::Failure(std::move(html).Error());
-    }
-    if (!owner.IsOpen()) {
-      co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
     }
     co_return co_await OpenPrintFlow(std::move(html).Value(), {}, document.options, geometry.Value());
   }

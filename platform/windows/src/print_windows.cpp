@@ -8,6 +8,7 @@
 
 #if __has_include(<winrt/Windows.Data.Pdf.h>)
 #include <winrt/Windows.Data.Pdf.h>
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.Streams.h>
 #define HUXERUI_PRINT_WINRT_PDF 1
 #endif
@@ -465,14 +466,16 @@ Outcome Spool(std::stop_token stop, PrintDevice device, Document document, PageG
   const Com<IWICImagingFactory> factory(raw);
 
   std::optional<Raster> image;
-  std::size_t count = 1;
+  const auto* file = std::get_if<FileSnapshot>(&document.source);
+  const auto* rendered = std::get_if<RasterPages>(&document.source);
+  std::size_t count = rendered ? rendered->page_ends.size() : 1;
 #if defined(HUXERUI_PRINT_WINRT_PDF)
   PdfDocument pdf{nullptr};
 #endif
-  if (document.format == FileFormat::Pdf) {
+  if (file && file->format == FileFormat::Pdf) {
 #if defined(HUXERUI_PRINT_WINRT_PDF)
     try {
-      pdf = OpenPdf(*document.bytes);
+      pdf = OpenPdf(*file->bytes);
       count = pdf.PageCount();
     } catch (const winrt::hresult_error& error) {
       return Failure<Submission>(PrintErrorCode::InvalidDocument, winrt::to_string(error.message()));
@@ -480,8 +483,8 @@ Outcome Spool(std::stop_token stop, PrintDevice device, Document document, PageG
 #else
     return Failure<Submission>(PrintErrorCode::UnsupportedFormat, "The Windows SDK PDF projection is unavailable");
 #endif
-  } else {
-    auto decoded = Decode(factory.get(), *document.bytes);
+  } else if (file) {
+    auto decoded = Decode(factory.get(), *file->bytes);
     if (!decoded.Succeeded()) return Outcome::Failure(std::move(decoded).Error());
     image.emplace(std::move(decoded).Value());
   }
@@ -513,8 +516,12 @@ Outcome Spool(std::stop_token stop, PrintDevice device, Document document, PageG
       return Failure<Submission>(PrintErrorCode::RenderFailed, WithError("Could not apply print page coordinates"));
     }
     bool drawn = false;
-    if (image) {
-      const auto dpi = ImageDpi(document);
+    if (rendered) {
+      auto raster = Decode(factory.get(), rendered->Page(number - 1));
+      if (!raster.Succeeded()) return Failure<Submission>(PrintErrorCode::RenderFailed, raster.Error().message);
+      drawn = DrawRaster(dc, raster.Value(), rendered->target);
+    } else if (image) {
+      const auto dpi = ImageDpi(*file);
       const auto target = PlacePage({image->width * 72.0F / dpi.width, image->height * 72.0F / dpi.height},
                                     geometry.printable_area, document.options.scaling);
       drawn = DrawRaster(dc, *image, target);
@@ -552,6 +559,8 @@ Outcome Spool(std::stop_token stop, PrintDevice device, Document document, PageG
 Task<Outcome> Print(PrintDevice device, Document document) {
   const auto geometry = Geometry(device, document.options.settings.margins);
   if (!geometry.Succeeded()) co_return Outcome::Failure(geometry.Error());
+  auto prepared = co_await PrepareRasterPages(document, geometry.Value());
+  if (!prepared.Succeeded()) co_return Outcome::Failure(std::move(prepared).Error());
   WorkerSequence worker;
   co_return co_await worker.Run(Spool, std::move(device), std::move(document), geometry.Value());
 }

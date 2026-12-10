@@ -1,8 +1,10 @@
 #include "print_internal.h"
 
 #include <algorithm>
-#include <cmath>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <exception>
 #include <utility>
 
 namespace huxerui::print {
@@ -20,9 +22,11 @@ struct PrintJob::Impl {
 
 namespace {
 
+using detail::BitmapSource;
 using detail::Document;
 using detail::Failure;
 using detail::FileFormat;
+using detail::FileSnapshot;
 
 constexpr std::size_t maximum_source_bytes = 256 * 1024 * 1024;
 constexpr std::size_t source_read_size = 256 * 1024;
@@ -87,7 +91,7 @@ std::optional<FileFormat> DetectFormat(const Bytes& bytes) {
 }
 
 template <class Source>
-Task<PrintResult<Document>> ReadDocument(Source source, PrintOptions options) {
+Task<PrintResult<Document>> MakeDocument(Source source, PrintOptions options) {
   if (options.title.empty()) {
     options.title = source.Name();
   }
@@ -121,8 +125,30 @@ Task<PrintResult<Document>> ReadDocument(Source source, PrintOptions options) {
   if (!format) {
     co_return Failure<Document>(PrintErrorCode::UnsupportedFormat, "Expected a PDF, PNG, or JPEG file");
   }
-  co_return PrintResult<Document>::Success({.options = std::move(options),
-      .bytes = std::move(bytes), .format = *format, .dialog_lease = {}});
+  co_return PrintResult<Document>::Success({std::move(options), FileSnapshot{std::move(bytes), *format}, {}});
+}
+
+Task<PrintResult<Document>> MakeDocument(PrintableDocument source, PrintOptions options) {
+  if (!source.paginate) {
+    co_return Failure<Document>(PrintErrorCode::InvalidDocument, "A printable document requires a paginator");
+  }
+  if (options.scaling != Scaling::Fit) {
+    co_return Failure<Document>(PrintErrorCode::InvalidSettings, "Application-drawn pages use the resolved paper geometry");
+  }
+  co_return PrintResult<Document>::Success({std::move(options), std::move(source), {}});
+}
+
+Task<PrintResult<Document>> MakeDocument(BitmapSource source, PrintOptions options) {
+  if (!source.bitmap.HasValue()) {
+    co_return Failure<Document>(PrintErrorCode::InvalidDocument, "The print bitmap has no pixels");
+  }
+  if (source.physical_size && !ValidSize(*source.physical_size)) {
+    co_return Failure<Document>(PrintErrorCode::InvalidSettings, "The bitmap physical size must be finite and positive");
+  }
+  if (!source.physical_size && options.scaling == Scaling::ActualSize) {
+    co_return Failure<Document>(PrintErrorCode::InvalidSettings, "Actual-size bitmap printing requires a positive physical size");
+  }
+  co_return PrintResult<Document>::Success({std::move(options), std::move(source), {}});
 }
 
 template <class T>
@@ -228,6 +254,15 @@ PrintResult<PageGeometry> ResolveGeometry(Size paper_size, Rect imageable_area, 
   return PrintResult<PageGeometry>::Success({paper_size, area, orientation});
 }
 
+PrintResult<PageGeometry> RequestedGeometry(const PrintSettings& settings) {
+  auto paper = settings.paper_size.value_or(Size{595.28F, 841.89F});
+  const auto orientation = settings.orientation.value_or(Orientation::Portrait);
+  if (orientation == Orientation::Landscape) {
+    std::swap(paper.width, paper.height);
+  }
+  return ResolveGeometry(paper, {0, 0, paper.width, paper.height}, orientation, settings.margins);
+}
+
 PrintResult<std::vector<std::size_t>> SelectPages(std::size_t page_count, std::vector<PageRange> ranges) {
   if (page_count == 0) {
     return Failure<std::vector<std::size_t>>(PrintErrorCode::InvalidDocument, "The print document has no pages");
@@ -258,6 +293,105 @@ Rect PlacePage(Size source, Rect area, Scaling scaling) {
   const float factor = scaling == Scaling::Fit ? std::min(area.width / source.width, area.height / source.height) : 1;
   const Size size{source.width * factor, source.height * factor};
   return {area.x + (area.width - size.width) / 2, area.y + (area.height - size.height) / 2, size.width, size.height};
+}
+
+namespace {
+
+Task<PrintResult<void>> AppendRasterPage(Bitmap bitmap, Bytes& bytes, std::vector<std::size_t>& page_ends) {
+  auto png = co_await bitmap.EncodeAsync();
+  if (png.empty()) {
+    co_return Failure<void>(PrintErrorCode::RenderFailed, "The encoded print page is empty");
+  }
+  if (png.size() > maximum_source_bytes - bytes.size()) {
+    co_return Failure<void>(PrintErrorCode::RenderFailed, "Encoded print pages are limited to 256 MiB per request");
+  }
+  if (bytes.empty()) {
+    bytes = std::move(png);
+  } else {
+    bytes.insert(bytes.end(), png.begin(), png.end());
+  }
+  page_ends.push_back(bytes.size());
+  co_return PrintResult<void>::Success();
+}
+
+PrintResult<Bitmap> PaintPage(const PagePainter& painter, PageGeometry geometry, Rect sheet) {
+  PaintSequence recording;
+  PaintContext paint(recording, sheet);
+  paint.PushClip(geometry.printable_area);
+  painter(paint);
+  paint.PopClip();
+  paint.Finish();
+
+  // Increase output density without letting a large sheet exhaust the renderer's pixel budget.
+  const double width = geometry.paper_size.width;
+  const double height = geometry.paper_size.height;
+  const auto scale = static_cast<float>(std::min({3.0, std::sqrt(8'000'000.0 / (width * height)),
+      8192.0 / width, 8192.0 / height}));
+  auto rendered = recording.RenderBitmap(geometry.paper_size, scale);
+  if (!rendered.Succeeded()) {
+    const auto code = rendered.Error() == SnapshotError::UnsupportedContent
+        ? PrintErrorCode::Unsupported : PrintErrorCode::RenderFailed;
+    return Failure<Bitmap>(code, "The renderer could not reproduce the complete print page");
+  }
+  return PrintResult<Bitmap>::Success(std::move(rendered).Value());
+}
+
+} // namespace
+
+Task<PrintResult<void>> PrepareRasterPages(Document& document, PageGeometry geometry) {
+  const auto* printable = std::get_if<PrintableDocument>(&document.source);
+  const auto* bitmap_source = std::get_if<BitmapSource>(&document.source);
+  if (!printable && !bitmap_source) {
+    co_return PrintResult<void>::Success();
+  }
+
+  try {
+    auto bytes = std::make_shared<Bytes>();
+    RasterPages output{bytes, {}, {0, 0, geometry.paper_size.width, geometry.paper_size.height}};
+    if (bitmap_source) {
+      auto selected = SelectPages(1, document.options.pages);
+      if (!selected.Succeeded()) {
+        co_return PrintResult<void>::Failure(std::move(selected).Error());
+      }
+      const auto size = bitmap_source->physical_size.value_or(bitmap_source->bitmap.IntrinsicSize());
+      output.target = PlacePage(size, geometry.printable_area, document.options.scaling);
+      auto appended = co_await AppendRasterPage(bitmap_source->bitmap, *bytes, output.page_ends);
+      if (!appended.Succeeded()) {
+        co_return appended;
+      }
+    } else {
+      auto pages = printable->paginate(geometry);
+      if (!pages.Succeeded()) {
+        co_return PrintResult<void>::Failure(std::move(pages).Error());
+      }
+      auto selected = SelectPages(pages.Value().size(), document.options.pages);
+      if (!selected.Succeeded()) {
+        co_return PrintResult<void>::Failure(std::move(selected).Error());
+      }
+      for (const auto number : selected.Value()) {
+        const auto& painter = pages.Value()[number - 1];
+        if (!painter) {
+          co_return Failure<void>(PrintErrorCode::InvalidDocument, "A selected page has no painter");
+        }
+        co_await Delay(std::chrono::milliseconds::zero());
+        auto bitmap = PaintPage(painter, geometry, output.target);
+        if (!bitmap.Succeeded()) {
+          co_return PrintResult<void>::Failure(std::move(bitmap).Error());
+        }
+        auto appended = co_await AppendRasterPage(std::move(bitmap).Value(), *bytes, output.page_ends);
+        if (!appended.Succeeded()) {
+          co_return appended;
+        }
+      }
+    }
+    document.source = std::move(output);
+    document.options.pages.clear();
+    co_return PrintResult<void>::Success();
+  } catch (const std::exception& error) {
+    co_return Failure<void>(PrintErrorCode::RenderFailed, error.what());
+  } catch (...) {
+    co_return Failure<void>(PrintErrorCode::RenderFailed, "The print page callback failed");
+  }
 }
 
 #if !defined(__APPLE__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !defined(_WIN32) && !defined(HUXERUI_PRINT_PLATFORM_BACKEND)
@@ -327,7 +461,7 @@ struct PrintService::Impl {
       }
     }
 
-    auto prepared = co_await ReadDocument(std::move(input), std::move(options));
+    auto prepared = co_await MakeDocument(std::move(input), std::move(options));
     if (!prepared.Succeeded()) {
       co_return PrintResult<Submission>::Failure(std::move(prepared).Error());
     }
@@ -362,6 +496,11 @@ Task<PrintResult<Submission>> PrintService::ShowDialogAsync(WindowHandle owner, 
   return Impl::PrintAsync(impl_, std::move(owner), {}, std::move(file), std::move(options));
 }
 
+Task<PrintResult<Submission>> PrintService::ShowDialogAsync(WindowHandle owner, PrintableDocument document,
+    PrintOptions options) const {
+  return Impl::PrintAsync(impl_, std::move(owner), {}, std::move(document), std::move(options));
+}
+
 Task<PrintResult<std::vector<Printer>>> PrintService::EnumeratePrintersAsync() const {
   return Impl::EnumerateAsync(impl_);
 }
@@ -382,6 +521,16 @@ Task<PrintResult<Submission>> PrintService::SubmitAsync(Printer printer, File fi
 Task<PrintResult<Submission>> PrintService::SubmitAsync(Printer printer, FileReference file,
     PrintOptions options) const {
   return Impl::PrintAsync(impl_, {}, std::move(printer), std::move(file), std::move(options));
+}
+
+Task<PrintResult<Submission>> PrintService::SubmitAsync(Printer printer, PrintableDocument document,
+    PrintOptions options) const {
+  return Impl::PrintAsync(impl_, {}, std::move(printer), std::move(document), std::move(options));
+}
+
+Task<PrintResult<Submission>> PrintService::SubmitAsync(Printer printer, Bitmap bitmap, PrintOptions options,
+    std::optional<Size> physical_size) const {
+  return Impl::PrintAsync(impl_, {}, std::move(printer), BitmapSource{std::move(bitmap), physical_size}, std::move(options));
 }
 
 void Install(ApplicationContext& context) {
