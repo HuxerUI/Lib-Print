@@ -315,8 +315,8 @@ Task<PrintResult<void>> AppendRasterPage(Bitmap bitmap, Bytes& bytes, std::vecto
 }
 
 PrintResult<Bitmap> PaintPage(const PagePainter& painter, PageGeometry geometry, Rect sheet) {
-  PaintSequence recording;
-  PaintContext paint(recording, sheet);
+  Drawing drawing;
+  PaintContext paint(drawing, sheet);
   paint.PushClip(geometry.printable_area);
   painter(paint);
   paint.PopClip();
@@ -327,7 +327,7 @@ PrintResult<Bitmap> PaintPage(const PagePainter& painter, PageGeometry geometry,
   const double height = geometry.paper_size.height;
   const auto scale = static_cast<float>(std::min({3.0, std::sqrt(8'000'000.0 / (width * height)),
       8192.0 / width, 8192.0 / height}));
-  auto rendered = recording.RenderBitmap(geometry.paper_size, scale);
+  auto rendered = drawing.RenderBitmap(geometry.paper_size, scale);
   if (!rendered.Succeeded()) {
     const auto code = rendered.Error() == SnapshotError::UnsupportedContent
         ? PrintErrorCode::Unsupported : PrintErrorCode::RenderFailed;
