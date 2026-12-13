@@ -55,21 +55,8 @@ Payload Request(Document& document) {
       {"actual", document.options.scaling == Scaling::ActualSize},
       {"pages", Payload(std::move(pages))}, {"left", margins.left}, {"top", margins.top},
       {"right", margins.right}, {"bottom", margins.bottom}};
-  if (auto* raster = std::get_if<RasterPages>(&document.source)) {
-    Payload::List ends;
-    for (const auto end : raster->page_ends) {
-      ends.emplace_back(static_cast<std::int64_t>(end));
-    }
+  if (std::holds_alternative<PrintableDocument>(document.source)) {
     args.emplace("format", raster_pages_format);
-    args.emplace("rasterPageEnds", Payload(std::move(ends)));
-    args.emplace("rasterWidth", raster->target.width);
-    args.emplace("rasterHeight", raster->target.height);
-    args.emplace("source", Payload(BufferReference(*raster->bytes, raster->bytes)));
-    raster->bytes.reset();
-    if (!settings.paper_size) {
-      args.emplace("width", std::min(raster->target.width, raster->target.height));
-      args.emplace("height", std::max(raster->target.width, raster->target.height));
-    }
   } else {
     auto& file = std::get<FileSnapshot>(document.source);
     args.emplace("format", static_cast<int>(file.format));
@@ -89,6 +76,33 @@ Payload Request(Document& document) {
   if (settings.duplex) args.emplace("duplex", static_cast<int>(*settings.duplex));
   if (settings.color) args.emplace("color", *settings.color == ColorMode::Color);
   return Payload(std::move(args));
+}
+
+Task<Reply> PrepareLayout(PlatformChannel channel, const Document& source, const Payload::Object& fields) {
+  const auto number = [&fields](const char* key) { return static_cast<float>(fields.at(key).AsDouble()); };
+  const Size size{number("width"), number("height")};
+  const Rect area{number("left"), number("top"), number("areaWidth"), number("areaHeight")};
+  const auto orientation = size.width > size.height ? Orientation::Landscape : Orientation::Portrait;
+  auto geometry = ResolveGeometry(size, area, orientation, source.options.settings.margins);
+  Payload::Object args{{"revision", fields.at("revision")}};
+  if (!geometry.Succeeded()) {
+    args.emplace("failure", geometry.Error().message);
+  } else {
+    auto prepared = source;
+    auto result = co_await PrepareRasterPages(prepared, geometry.Value());
+    if (!result.Succeeded()) {
+      args.emplace("failure", result.Error().message);
+    } else {
+      const auto& pages = std::get<RasterPages>(prepared.source);
+      Payload::List ends;
+      for (const auto end : pages.page_ends) {
+        ends.emplace_back(static_cast<std::int64_t>(end));
+      }
+      args.emplace("rasterPageEnds", Payload(std::move(ends)));
+      args.emplace("source", Payload(BufferReference(*pages.bytes, pages.bytes)));
+    }
+  }
+  co_return co_await Invoke(channel, "layout", Payload(std::move(args)));
 }
 
 Task<PrintResult<JobStatus>> QueryJobStatus(std::string id) {
@@ -113,19 +127,6 @@ Task<PrintResult<void>> CancelJob(std::string id) {
 }
 
 Task<Outcome> Print(WindowHandle owner, Document document) {
-  if (!std::holds_alternative<FileSnapshot>(document.source)) {
-    const auto geometry = RequestedGeometry(document.options.settings);
-    if (!geometry.Succeeded()) {
-      co_return Outcome::Failure(geometry.Error());
-    }
-    auto prepared = co_await PrepareRasterPages(document, geometry.Value());
-    if (!prepared.Succeeded()) {
-      co_return Outcome::Failure(std::move(prepared).Error());
-    }
-    if (!owner.IsOpen()) {
-      co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
-    }
-  }
   ChannelLifetime window{OpenPlatformModule<PlatformChannel>(window_module)};
   auto request = Request(document);
   auto started = co_await Invoke(window.channel, "start", std::move(request));
@@ -149,6 +150,10 @@ Task<Outcome> Print(WindowHandle owner, Document document) {
       co_return Outcome::Success({SubmissionOutcome::Cancelled, {}});
     } else if (phase == "unknown") {
       co_return Outcome::Success({SubmissionOutcome::Unknown, job()});
+    } else if (phase == "layout") {
+      auto layout = co_await PrepareLayout(window.channel, document, fields);
+      if (!layout.Succeeded()) co_return Outcome::Failure(std::move(layout).Error());
+      continue;
     }
     co_await Delay(std::chrono::milliseconds(50));
   }

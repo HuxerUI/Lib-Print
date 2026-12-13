@@ -314,20 +314,42 @@ Task<PrintResult<void>> AppendRasterPage(Bitmap bitmap, Bytes& bytes, std::vecto
   co_return PrintResult<void>::Success();
 }
 
-PrintResult<Bitmap> PaintPage(const PagePainter& painter, PageGeometry geometry, Rect sheet) {
+} // namespace
+
+PrintResult<std::vector<PagePainter>> SelectPainters(const PrintableDocument& document, PageGeometry geometry,
+                                                    const std::vector<PageRange>& ranges) {
+  using Result = PrintResult<std::vector<PagePainter>>;
+  auto pages = document.paginate(geometry);
+  if (!pages.Succeeded()) return Result::Failure(std::move(pages).Error());
+  const auto selected = SelectPages(pages.Value().size(), ranges);
+  if (!selected.Succeeded()) return Result::Failure(selected.Error());
+  std::vector<PagePainter> painters;
+  painters.reserve(selected.Value().size());
+  for (const auto number : selected.Value()) {
+    auto& painter = pages.Value()[number - 1];
+    if (!painter) return Failure<std::vector<PagePainter>>(PrintErrorCode::InvalidDocument, "A selected page has no painter");
+    painters.push_back(std::move(painter));
+  }
+  return Result::Success(std::move(painters));
+}
+
+Drawing RecordPage(const PagePainter& painter, PageGeometry geometry) {
   Drawing drawing;
-  PaintContext paint(drawing, sheet);
+  PaintContext paint(drawing, {0, 0, geometry.paper_size.width, geometry.paper_size.height});
   paint.PushClip(geometry.printable_area);
   painter(paint);
   paint.PopClip();
   paint.Finish();
+  return drawing;
+}
 
+PrintResult<Bitmap> ReplayPage(const Drawing& drawing, Size paper_size) {
   // Increase output density without letting a large sheet exhaust the renderer's pixel budget.
-  const double width = geometry.paper_size.width;
-  const double height = geometry.paper_size.height;
+  const double width = paper_size.width;
+  const double height = paper_size.height;
   const auto scale = static_cast<float>(std::min({3.0, std::sqrt(8'000'000.0 / (width * height)),
       8192.0 / width, 8192.0 / height}));
-  auto rendered = drawing.RenderBitmap(geometry.paper_size, scale);
+  auto rendered = drawing.RenderBitmap(paper_size, scale);
   if (!rendered.Succeeded()) {
     const auto code = rendered.Error() == SnapshotError::UnsupportedContent
         ? PrintErrorCode::Unsupported : PrintErrorCode::RenderFailed;
@@ -335,8 +357,6 @@ PrintResult<Bitmap> PaintPage(const PagePainter& painter, PageGeometry geometry,
   }
   return PrintResult<Bitmap>::Success(std::move(rendered).Value());
 }
-
-} // namespace
 
 Task<PrintResult<void>> PrepareRasterPages(Document& document, PageGeometry geometry) {
   const auto* printable = std::get_if<PrintableDocument>(&document.source);
@@ -360,21 +380,13 @@ Task<PrintResult<void>> PrepareRasterPages(Document& document, PageGeometry geom
         co_return appended;
       }
     } else {
-      auto pages = printable->paginate(geometry);
+      auto pages = SelectPainters(*printable, geometry, document.options.pages);
       if (!pages.Succeeded()) {
         co_return PrintResult<void>::Failure(std::move(pages).Error());
       }
-      auto selected = SelectPages(pages.Value().size(), document.options.pages);
-      if (!selected.Succeeded()) {
-        co_return PrintResult<void>::Failure(std::move(selected).Error());
-      }
-      for (const auto number : selected.Value()) {
-        const auto& painter = pages.Value()[number - 1];
-        if (!painter) {
-          co_return Failure<void>(PrintErrorCode::InvalidDocument, "A selected page has no painter");
-        }
+      for (const auto& painter : pages.Value()) {
         co_await Delay(std::chrono::milliseconds::zero());
-        auto bitmap = PaintPage(painter, geometry, output.target);
+        auto bitmap = ReplayPage(RecordPage(painter, geometry), geometry.paper_size);
         if (!bitmap.Succeeded()) {
           co_return PrintResult<void>::Failure(std::move(bitmap).Error());
         }

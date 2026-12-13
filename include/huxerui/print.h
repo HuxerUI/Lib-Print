@@ -153,11 +153,12 @@ using PagePainter = std::function<void(PaintContext&)>;
 
 /// @brief An application-owned source that paginates and draws against the resolved paper geometry.
 ///
-/// Selected pages are rendered and encoded one at a time. The encoded pages for one request are limited to 256 MiB.
+/// The interactive flow can paginate the same document again when the paper geometry changes.
+/// Backends that encode application-drawn pages limit the encoded page data to 256 MiB per layout.
 struct PrintableDocument {
   /// Returns one painter for each page, in document order, or a diagnostic failure.
-  /// Called on the application thread when the backend can resolve the page geometry. Own the data
-  /// captured by the paginator and its painters so they can use the same snapshot after the caller returns.
+  /// Called on the application thread. Return a consistent result for the same owned data and page geometry.
+  /// Keep the data captured by the paginator and its painters alive for the entire print request.
   std::function<PrintResult<std::vector<PagePainter>>(PageGeometry)> paginate;
 };
 
@@ -285,14 +286,14 @@ public:
   /// @return A lazy task yielding a capability snapshot or a diagnostic failure.
   Task<PrintResult<PrintCapabilities>> QueryCapabilitiesAsync() const;
 
-  /// @brief Presents system printing for a local file.
+  /// @brief Opens the platform print dialog or browser print flow for a local file.
   /// @param owner Originating window for presentation.
   /// @param file Ordinary local PDF, PNG, or JPEG file.
   /// @param options Page ranges, scaling, document margins, and destination preferences.
   /// @return A lazy task yielding the observable outcome or a diagnostic failure.
   Task<PrintResult<Submission>> ShowDialogAsync(WindowHandle owner, File file, PrintOptions options = {}) const;
 
-  /// @brief Presents system printing for a retained file reference.
+  /// @brief Opens the platform print dialog or browser print flow for a retained file reference.
   /// @param owner Originating window for presentation.
   /// @param file Ordinary PDF, PNG, or JPEG reference, retained through its last source read.
   /// @param options Page ranges, scaling, document margins, and destination preferences.
@@ -300,8 +301,9 @@ public:
   Task<PrintResult<Submission>> ShowDialogAsync(WindowHandle owner, FileReference file,
       PrintOptions options = {}) const;
 
-  /// @brief Presents system printing for an application-drawn document.
-  /// Backends that prepare pages before showing the system UI use the requested or default paper geometry.
+  /// @brief Opens the platform print dialog or browser print flow for an application-drawn document.
+  /// Platforms that report paper or printable-area changes during setup can request a new layout.
+  /// Web lays out pages at the requested or default geometry before opening the browser's print dialog.
   ///
   /// @param owner Originating window for presentation.
   /// @param document Paginator and owned data for drawing the selected pages.

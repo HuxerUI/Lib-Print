@@ -79,6 +79,10 @@ PrintResult<PageGeometry> ResolveGeometry(Size paper_size, Rect imageable_area, 
 PrintResult<PageGeometry> RequestedGeometry(const PrintSettings& settings);
 PrintResult<std::vector<std::size_t>> SelectPages(std::size_t page_count, std::vector<PageRange> ranges);
 Rect PlacePage(Size source, Rect area, Scaling scaling);
+PrintResult<std::vector<PagePainter>> SelectPainters(const PrintableDocument& document, PageGeometry geometry,
+                                                    const std::vector<PageRange>& ranges);
+Drawing RecordPage(const PagePainter& painter, PageGeometry geometry);
+PrintResult<Bitmap> ReplayPage(const Drawing& drawing, Size paper_size);
 Task<PrintResult<void>> PrepareRasterPages(Document& document, PageGeometry geometry);
 
 } // namespace huxerui::print::detail

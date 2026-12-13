@@ -42,6 +42,7 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -88,6 +89,9 @@ public final class PrintModule implements HuxerUIPlatformModule {
                 return start(input, result);
             } else if (method.equals("poll")) {
                 poll(result);
+            } else if (method.equals("layout")) {
+                adapter.completeLayout(input.fields());
+                result.complete(PlatformPayload.nullValue());
             } else if (method.equals("query") || method.equals("cancel")) {
                 final PrintJob selected = find(input.requireString());
                 if (method.equals("query")) {
@@ -141,8 +145,14 @@ public final class PrintModule implements HuxerUIPlatformModule {
         }
         final Adapter prepared = new Adapter(context.getCacheDir(), fields);
         final PrintAttributes initial = defaults.build();
-        final HuxerUIBufferReference source = fields.get("source").requireBufferReference();
         adapter = prepared;
+        if (prepared.format == RASTER_PAGES_FORMAT) {
+            MAIN.post(() -> {
+                if (!prepared.stopped) openSystemDialog(prepared, initial, result);
+            });
+            return prepared::stop;
+        }
+        final HuxerUIBufferReference source = fields.get("source").requireBufferReference();
         try {
             WORKER.execute(() -> {
                 String failureCode = "print/system";
@@ -204,7 +214,9 @@ public final class PrintModule implements HuxerUIPlatformModule {
         } else if (adapter.finished && System.nanoTime() - adapter.finishedAt > 1000000000L) {
             phase(result, "unknown");
         } else {
-            phase(result, "waiting");
+            final PlatformPayload layout = adapter.nextLayout();
+            if (layout == null) phase(result, "waiting");
+            else result.complete(layout);
         }
     }
 
@@ -283,6 +295,46 @@ public final class PrintModule implements HuxerUIPlatformModule {
                     width - points(margins.getRightMils()), height - points(margins.getBottomMils()));
         }
 
+        boolean sameGeometry(Layout other) {
+            return width == other.width && height == other.height && area.equals(other.area);
+        }
+    }
+
+    private static final class LayoutRequest {
+        final long revision;
+        final Layout layout;
+        final CancellationSignal signal;
+        final PrintDocumentAdapter.LayoutResultCallback callback;
+        boolean sent;
+
+        LayoutRequest(long revision, Layout layout, CancellationSignal signal,
+                      PrintDocumentAdapter.LayoutResultCallback callback) {
+            this.revision = revision;
+            this.layout = layout;
+            this.signal = signal;
+            this.callback = callback;
+        }
+    }
+
+    private static final class GeneratedPages {
+        final File file;
+        final List<PlatformPayload> ends;
+        final Layout layout;
+        private int references = 1;
+
+        GeneratedPages(File file, List<PlatformPayload> ends, Layout layout) {
+            this.file = file;
+            this.ends = ends;
+            this.layout = layout;
+        }
+
+        synchronized void retain() {
+            ++references;
+        }
+
+        synchronized void release() {
+            if (--references == 0) file.delete();
+        }
     }
 
     private static final class Adapter extends PrintDocumentAdapter {
@@ -294,12 +346,12 @@ public final class PrintModule implements HuxerUIPlatformModule {
         final RectF margins;
         final float dpiX;
         final float dpiY;
-        final List<PlatformPayload> rasterPageEnds;
-        final float rasterWidth;
-        final float rasterHeight;
         int imageWidth;
         int imageHeight;
-        Layout finalLayout;
+        volatile Layout finalLayout;
+        private LayoutRequest pendingLayout;
+        private GeneratedPages generated;
+        private long revision;
         List<Integer> selected = Collections.emptyList();
         volatile boolean stopped;
         private volatile File source;
@@ -318,14 +370,11 @@ public final class PrintModule implements HuxerUIPlatformModule {
             final boolean hasDpi = fields.containsKey("dpiX");
             dpiX = hasDpi ? (float) fields.get("dpiX").requireDouble() : 96;
             dpiY = hasDpi ? (float) fields.get("dpiY").requireDouble() : 96;
-            rasterPageEnds = format == RASTER_PAGES_FORMAT ? fields.get("rasterPageEnds").elements()
-                    : Collections.emptyList();
-            rasterWidth = format == RASTER_PAGES_FORMAT ? (float) fields.get("rasterWidth").requireDouble() : 0;
-            rasterHeight = format == RASTER_PAGES_FORMAT ? (float) fields.get("rasterHeight").requireDouble() : 0;
         }
 
         @Override public void onLayout(PrintAttributes oldAttributes, PrintAttributes attributes,
                 CancellationSignal signal, LayoutResultCallback callback, Bundle extras) {
+            cancelPendingLayout();
             finalLayout = null;
             if (signal.isCanceled() || stopped) {
                 callback.onLayoutCancelled();
@@ -335,11 +384,106 @@ public final class PrintModule implements HuxerUIPlatformModule {
                 callback.onLayoutFailed("The print destination did not provide page geometry");
                 return;
             }
-            finalLayout = new Layout(attributes, extras != null && extras.getBoolean(EXTRA_PRINT_PREVIEW));
+            final Layout layout = new Layout(attributes, extras != null && extras.getBoolean(EXTRA_PRINT_PREVIEW));
             failure = null;
+            if (format == RASTER_PAGES_FORMAT && (generated == null || !generated.layout.sameGeometry(layout))) {
+                pendingLayout = new LayoutRequest(++revision, layout, signal, callback);
+                return;
+            }
+            finalLayout = layout;
+            finishLayout(callback, format != RASTER_PAGES_FORMAT);
+        }
+
+        private void finishLayout(LayoutResultCallback callback, boolean changed) {
             final PrintDocumentInfo info = new PrintDocumentInfo.Builder(title)
                     .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT).setPageCount(selected.size()).build();
-            callback.onLayoutFinished(info, true);
+            callback.onLayoutFinished(info, changed);
+        }
+
+        private void cancelPendingLayout() {
+            final LayoutRequest request = pendingLayout;
+            if (request != null) {
+                pendingLayout = null;
+                request.callback.onLayoutCancelled();
+            }
+        }
+
+        PlatformPayload nextLayout() {
+            final LayoutRequest request = pendingLayout;
+            if (request == null) return null;
+            if (request.signal.isCanceled()) {
+                cancelPendingLayout();
+                return null;
+            }
+            if (request.sent) return null;
+            request.sent = true;
+            final Layout layout = request.layout;
+            final Map<String, PlatformPayload> fields = new HashMap<>();
+            fields.put("phase", PlatformPayload.string("layout"));
+            fields.put("revision", PlatformPayload.int64(request.revision));
+            fields.put("width", PlatformPayload.doubleValue(layout.width));
+            fields.put("height", PlatformPayload.doubleValue(layout.height));
+            fields.put("left", PlatformPayload.doubleValue(layout.area.left));
+            fields.put("top", PlatformPayload.doubleValue(layout.area.top));
+            fields.put("areaWidth", PlatformPayload.doubleValue(layout.area.width()));
+            fields.put("areaHeight", PlatformPayload.doubleValue(layout.area.height()));
+            return PlatformPayload.object(fields);
+        }
+
+        void completeLayout(Map<String, PlatformPayload> fields) {
+            final LayoutRequest request = pendingLayout;
+            if (request == null || request.revision != fields.get("revision").requireInt64()) return;
+            if (request.signal.isCanceled()) {
+                cancelPendingLayout();
+                return;
+            }
+            if (fields.containsKey("failure")) {
+                rejectLayout(request, fields.get("failure").requireString());
+                return;
+            }
+            final List<PlatformPayload> ends = fields.get("rasterPageEnds").elements();
+            final HuxerUIBufferReference source = fields.get("source").requireBufferReference();
+            try {
+                WORKER.execute(() -> {
+                    try (HuxerUIBufferReference retained = source) {
+                        final File file = stage(retained, request.signal);
+                        MAIN.post(() -> acceptLayout(request, new GeneratedPages(file, ends, request.layout)));
+                    } catch (Exception error) {
+                        MAIN.post(() -> rejectLayout(request, diagnostic(error)));
+                    }
+                });
+            } catch (RuntimeException error) {
+                source.close();
+                rejectLayout(request, diagnostic(error));
+            }
+        }
+
+        private void acceptLayout(LayoutRequest request, GeneratedPages pages) {
+            if (pendingLayout != request || stopped || request.signal.isCanceled()) {
+                pages.release();
+                if (pendingLayout == request) cancelPendingLayout();
+                return;
+            }
+            if (generated != null) generated.release();
+            generated = pages;
+            pendingLayout = null;
+            finalLayout = request.layout;
+            failure = null;
+            final List<Integer> selection = new ArrayList<>(pages.ends.size());
+            for (int i = 0; i < pages.ends.size(); ++i) selection.add(i);
+            selected = selection;
+            finishLayout(request.callback, true);
+        }
+
+        private void rejectLayout(LayoutRequest request, String message) {
+            if (pendingLayout != request) return;
+            if (request.signal.isCanceled()) {
+                cancelPendingLayout();
+                return;
+            }
+            pendingLayout = null;
+            failure = message;
+            request.callback.onLayoutFailed(message);
         }
 
         void stop() {
@@ -350,6 +494,11 @@ public final class PrintModule implements HuxerUIPlatformModule {
                 source = null;
             }
             if (file != null) file.delete();
+            cancelPendingLayout();
+            if (generated != null) {
+                generated.release();
+                generated = null;
+            }
         }
 
         @Override public void onFinish() {
@@ -365,8 +514,6 @@ public final class PrintModule implements HuxerUIPlatformModule {
                 try (PdfRenderer renderer = openPdf(file)) {
                     count = renderer.getPageCount();
                 }
-            } else if (format == RASTER_PAGES_FORMAT) {
-                count = rasterPageEnds.size();
             } else {
                 final BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
@@ -398,7 +545,17 @@ public final class PrintModule implements HuxerUIPlatformModule {
         }
 
         private void stageSource(HuxerUIBufferReference buffer) throws IOException {
-            if (stopped) return;
+            final File file = stage(buffer, null);
+            synchronized (this) {
+                if (!stopped) {
+                    source = file;
+                    return;
+                }
+            }
+            file.delete();
+        }
+
+        private File stage(HuxerUIBufferReference buffer, CancellationSignal signal) throws IOException {
             final File file = File.createTempFile("huxerui-print-", ".tmp", cache);
             boolean retained = false;
             try {
@@ -406,18 +563,19 @@ public final class PrintModule implements HuxerUIPlatformModule {
                     final FileChannel channel = output.getChannel();
                     buffer.withBuffer(bytes -> {
                         try {
-                            while (!stopped && bytes.hasRemaining()) channel.write(bytes);
+                            while (!stopped && (signal == null || !signal.isCanceled()) && bytes.hasRemaining()) {
+                                channel.write(bytes);
+                            }
                         } catch (IOException error) {
                             throw new IllegalStateException(diagnostic(error), error);
                         }
                     });
                 }
-                synchronized (this) {
-                    if (!stopped) {
-                        source = file;
-                        retained = true;
-                    }
+                if (stopped || (signal != null && signal.isCanceled())) {
+                    throw new IOException("Print preparation stopped");
                 }
+                retained = true;
+                return file;
             } finally {
                 if (!retained) file.delete();
             }
@@ -443,34 +601,38 @@ public final class PrintModule implements HuxerUIPlatformModule {
                                       WriteResultCallback callback) {
             final Layout current = finalLayout;
             final List<Integer> filePages = selected;
+            final GeneratedPages raster = generated;
+            if (raster != null) raster.retain();
             WORKER.execute(() -> {
                 try {
                     final List<PageRange> written;
                     try (FileOutputStream output = new ParcelFileDescriptor.AutoCloseOutputStream(destination)) {
                         if (current == null) throw new IllegalStateException("The print document has no current layout");
-                        written = writePages(current, requested, filePages, signal, output);
+                        written = writePages(current, requested, filePages, raster, signal, output);
                     }
                     MAIN.post(() -> {
-                        if (signal.isCanceled() || stopped) callback.onWriteCancelled();
+                        if (signal.isCanceled() || stopped || current != finalLayout) callback.onWriteCancelled();
                         else if (written.isEmpty()) callback.onWriteFailed("No requested pages are available");
                         else callback.onWriteFinished(written.toArray(new PageRange[0]));
                     });
                 } catch (Exception error) {
                     MAIN.post(() -> {
-                        if (signal.isCanceled() || stopped) callback.onWriteCancelled();
+                        if (signal.isCanceled() || stopped || current != finalLayout) callback.onWriteCancelled();
                         else {
                             Log.w("HuxerUIPrint", "Could not write the prepared print pages", error);
                             failure = diagnostic(error);
                             callback.onWriteFailed(failure);
                         }
                     });
+                } finally {
+                    if (raster != null) raster.release();
                 }
             });
         }
 
         private List<PageRange> writePages(Layout current, PageRange[] requested, List<Integer> filePages,
-                CancellationSignal signal, FileOutputStream output) throws Exception {
-            final File file = sourceFile();
+                GeneratedPages raster, CancellationSignal signal, FileOutputStream output) throws Exception {
+            final File file = raster != null ? raster.file : sourceFile();
             final Bitmap image = format != 0 && format != RASTER_PAGES_FORMAT ? decodeImage(file) : null;
             final List<PageRange> written = new ArrayList<>();
             final PdfDocument document = new PdfDocument();
@@ -490,7 +652,7 @@ public final class PrintModule implements HuxerUIPlatformModule {
                     }
                 }
                 for (int index = 0; index < count; ++index) {
-                    if (signal.isCanceled() || stopped) break;
+                    if (signal.isCanceled() || stopped || current != finalLayout) break;
                     boolean select = writeAll;
                     for (PageRange range : requested) {
                         if (range.getStart() <= index && range.getEnd() >= index) {
@@ -506,8 +668,8 @@ public final class PrintModule implements HuxerUIPlatformModule {
                             try (PdfRenderer.Page sourcePage = pdf.openPage(filePages.get(index))) {
                                 drawPdf(page.getCanvas(), current, sourcePage);
                             }
-                        } else if (format == RASTER_PAGES_FORMAT) {
-                            drawRasterPage(page.getCanvas(), current, file, filePages.get(index));
+                        } else if (raster != null) {
+                            drawRasterPage(page.getCanvas(), current, raster, filePages.get(index));
                         } else if (image != null) {
                             final RectF target = target(current, imageWidth * 72.0f / dpiX, imageHeight * 72.0f / dpiY);
                             clip(page.getCanvas(), current);
@@ -520,7 +682,7 @@ public final class PrintModule implements HuxerUIPlatformModule {
                     }
                     written.add(new PageRange(index, index));
                 }
-                if (!signal.isCanceled() && !stopped && !written.isEmpty()) document.writeTo(output);
+                if (!signal.isCanceled() && !stopped && current == finalLayout && !written.isEmpty()) document.writeTo(output);
                 if (written.size() == count) return Collections.singletonList(PageRange.ALL_PAGES);
             } finally {
                 document.close();
@@ -544,19 +706,16 @@ public final class PrintModule implements HuxerUIPlatformModule {
             }
         }
 
-        private void drawRasterPage(Canvas canvas, Layout layout, File file, int index) throws IOException {
-            final long offset = index == 0 ? 0 : rasterPageEnds.get(index - 1).requireInt64();
-            try (FileInputStream input = new FileInputStream(file)) {
+        private void drawRasterPage(Canvas canvas, Layout layout, GeneratedPages raster, int index) throws IOException {
+            final long offset = index == 0 ? 0 : raster.ends.get(index - 1).requireInt64();
+            try (FileInputStream input = new FileInputStream(raster.file)) {
                 input.getChannel().position(offset);
                 try (BufferedInputStream stream = new BufferedInputStream(input)) {
                     final Bitmap bitmap = BitmapFactory.decodeStream(stream);
                     if (bitmap == null) throw new IOException("Could not decode a rendered print page");
                     try {
-                        // The prepared sheet keeps its physical size if the system UI changes paper.
-                        final float x = (layout.width - rasterWidth) / 2;
-                        final float y = (layout.height - rasterHeight) / 2;
                         clip(canvas, layout);
-                        canvas.drawBitmap(bitmap, null, new RectF(x, y, x + rasterWidth, y + rasterHeight),
+                        canvas.drawBitmap(bitmap, null, new RectF(0, 0, layout.width, layout.height),
                                 new Paint(Paint.FILTER_BITMAP_FLAG));
                     } finally {
                         bitmap.recycle();

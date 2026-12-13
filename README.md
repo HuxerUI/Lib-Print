@@ -84,8 +84,15 @@ group output in one job, or reuse the printer for separate submissions when each
 it at a particular physical size, pass `Scaling::ActualSize` in the options and supply the width and height in
 points as the last argument.
 
-Windows, macOS, and Linux paginate with the geometry returned by the dialog or queue. Android, iOS, and Web
-prepare application-drawn pages using the requested geometry or A4 by default before opening the system UI.
+`ShowDialogAsync` opens the platform or browser print interface. macOS, iOS, and Android can request a new
+layout when the selected paper changes, as can the Windows system preview. Linux and the Win32 fallback use the
+settings returned by their print dialogs. Web prepares pages at the requested geometry or A4 by default and passes
+them to the browser's print flow. Capture the document data by value or keep a shared snapshot so each pagination
+reads the same content.
+
+An application can show its own preview before calling `ShowDialogAsync`. For a `PrintableDocument`,
+use the same paginator and page painters to draw the preview at the chosen geometry, for example with
+`Drawing::RenderBitmap`. Print settings selected later can change the final page geometry.
 
 ## Document and job behavior
 
@@ -104,21 +111,17 @@ prepare application-drawn pages using the requested geometry or A4 by default be
 
 | Platform | System flow | Direct submission and job tracking |
 | --- | --- | --- |
-| macOS | AppKit sheet, with file placement based on the selected settings and a system PDF destination. | CUPS enumeration, settings, submission, status, and cancellation. |
-| Windows | Win32 print property sheet for destination and paper settings. Use a system PDF queue for file output. PDF input needs Windows SDK C++/WinRT headers. | Windows spooler enumeration, settings, submission, status, and cancellation. |
-| Linux | GTK 4.14+ print dialog for destination and paper settings. The desktop backend determines file destinations. Use application-defined page ranges. | CUPS enumeration, settings, submission, status, and cancellation. |
-| Android | System print UI, with file placement updated for the selected paper and a PDF destination. | The application can query and cancel its own jobs. |
-| iOS | UIKit print UI using a document prepared at the requested or default geometry. | System printer picker, available color and duplex information, and direct submission to the selected printer. |
+| macOS | AppKit print sheet with native preview and a system PDF destination. | CUPS enumeration, settings, submission, status, and cancellation. |
+| Windows | Windows system print preview with a Win32 print property sheet fallback. Use a system PDF queue for file output. PDF input needs Windows SDK C++/WinRT headers. | Windows spooler enumeration and direct submission with job status and cancellation. |
+| Linux | GTK 4.14+ print dialog for printer and paper settings. The desktop backend determines file destinations. Use application-defined page ranges. | CUPS enumeration, settings, submission, status, and cancellation. |
+| Android | System print preview with pagination and file placement updated for the selected paper and a PDF destination. | The application can query and cancel its own jobs. |
+| iOS | UIKit print preview with pagination and file placement based on the selected paper. | System printer picker, available color and duplex information, and direct submission to the selected printer. |
 | Web | Browser print for prepared pages. CMake packages PDF.js and its character maps locally for PDF input. | Browser-managed destinations and an observable print-flow event. |
 
 Linux needs development packages for GTK 4.14+, CUPS, Cairo PDF, and Poppler GLib. Its mcpp build obtains compile and
 link flags from the target's `pkg-config` environment. For an offline web CMake build, set the
 `HUXERUI_PRINT_PDFJS_DIR` cache variable to an unpacked PDF.js distribution. Set the environment variable of the same
 name when using mcpp for browser PDF input.
-
-## Roadmap
-
-See the [roadmap](ROADMAP.md) for future layout and output work.
 
 ## License
 

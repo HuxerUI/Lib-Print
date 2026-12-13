@@ -13,19 +13,35 @@
 #define HUXERUI_PRINT_WINRT_PDF 1
 #endif
 
+#if defined(HUXERUI_PRINT_WINRT_PDF) && __has_include(<winrt/Windows.Graphics.Printing.h>) && \
+    __has_include(<DocumentSource.h>) && __has_include(<windows.data.pdf.interop.h>)
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <DocumentSource.h>
+#include <PrintPreview.h>
+#include <printmanagerinterop.h>
+#include <roapi.h>
+#include <windows.data.pdf.interop.h>
+#include <winrt/Windows.Graphics.Printing.h>
+#define HUXERUI_PRINT_WINRT_DIALOG 1
+#endif
+
 #include "../../../src/print_internal.h"
 
 #include <huxerui/windows/platform_registry.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstring>
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 namespace huxerui::print::detail {
 namespace {
@@ -456,6 +472,553 @@ PrintResult<Raster> RasterizePdf(IWICImagingFactory* factory, const PdfPage& pag
 }
 #endif
 
+#if defined(HUXERUI_PRINT_WINRT_DIALOG)
+
+namespace printing = winrt::Windows::Graphics::Printing;
+using NativeOutcome = std::optional<Outcome>;
+
+struct NativeContent {
+  Document document;
+  std::optional<Raster> image;
+  PdfDocument pdf{nullptr};
+  std::vector<std::size_t> selected;
+  winrt::com_ptr<ID2D1Device> graphics;
+  winrt::com_ptr<IWICImagingFactory> imaging;
+  winrt::com_ptr<IPdfRendererNative> pdf_renderer;
+};
+
+PrintResult<NativeContent> OpenNativeContent(Document document) {
+  using Result = PrintResult<NativeContent>;
+  const Apartment apartment;
+  if (FAILED(apartment.result)) {
+    return Failure<NativeContent>(PrintErrorCode::PlatformFailure, "Could not initialize Windows printing");
+  }
+
+  document.dialog_lease.reset();
+  NativeContent content{std::move(document)};
+  try {
+    winrt::com_ptr<ID3D11Device> device;
+    auto create_device = [&](D3D_DRIVER_TYPE driver) {
+      return D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+          nullptr, 0, D3D11_SDK_VERSION, device.put(), nullptr, nullptr);
+    };
+    if (FAILED(create_device(D3D_DRIVER_TYPE_HARDWARE))) {
+      winrt::check_hresult(create_device(D3D_DRIVER_TYPE_WARP));
+    }
+    const auto dxgi = device.as<IDXGIDevice>();
+    winrt::com_ptr<ID2D1Factory1> factory;
+    winrt::check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory1),
+        nullptr, factory.put_void()));
+    winrt::check_hresult(factory->CreateDevice(dxgi.get(), content.graphics.put()));
+    winrt::check_hresult(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        __uuidof(IWICImagingFactory), content.imaging.put_void()));
+
+    if (const auto* file = std::get_if<FileSnapshot>(&content.document.source)) {
+      std::size_t count = 1;
+      if (file->format == FileFormat::Pdf) {
+        try {
+          content.pdf = OpenPdf(*file->bytes);
+          count = content.pdf.PageCount();
+        } catch (const winrt::hresult_error& error) {
+          return Failure<NativeContent>(PrintErrorCode::InvalidDocument, winrt::to_string(error.message()));
+        }
+        winrt::check_hresult(PdfCreateRenderer(dxgi.get(), content.pdf_renderer.put()));
+      } else {
+        auto image = Decode(content.imaging.get(), *file->bytes);
+        if (!image.Succeeded()) return Result::Failure(std::move(image).Error());
+        content.image = std::move(image).Value();
+        winrt::com_ptr<ID2D1DeviceContext> context;
+        winrt::check_hresult(content.graphics->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, context.put()));
+        if (static_cast<UINT32>(std::max(content.image->width, content.image->height)) > context->GetMaximumBitmapSize()) {
+          return Failure<NativeContent>(PrintErrorCode::PlatformFailure, "The image exceeds the native preview texture limits");
+        }
+      }
+      auto selected = SelectPages(count, content.document.options.pages);
+      if (!selected.Succeeded()) return Result::Failure(std::move(selected).Error());
+      content.selected = std::move(selected).Value();
+    }
+    return Result::Success(std::move(content));
+  } catch (const winrt::hresult_error& error) {
+    return Failure<NativeContent>(PrintErrorCode::PlatformFailure, winrt::to_string(error.message()));
+  }
+}
+
+constexpr float dips_per_point = 96.0F / 72.0F;
+
+D2D1_RECT_F D2DRect(Rect rect) {
+  return D2D1::RectF(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+}
+
+void DrawBitmap(ID2D1DeviceContext& context, Size size, std::span<const std::byte> pixels,
+                D2D1_PIXEL_FORMAT format, Rect target) {
+  winrt::com_ptr<ID2D1Bitmap1> bitmap;
+  const auto width = static_cast<UINT32>(size.width);
+  winrt::check_hresult(context.CreateBitmap(D2D1::SizeU(width, static_cast<UINT32>(size.height)),
+      pixels.data(), width * 4, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, format, 96, 96), bitmap.put()));
+  const auto destination = D2DRect(target);
+  context.DrawBitmap(bitmap.get(), &destination, 1, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+}
+
+class NativePrintSource : public winrt::implements<NativePrintSource, printing::IPrintDocumentSource,
+                                                       IPrintDocumentPageSource, IPrintPreviewPageCollection> {
+public:
+  NativePrintSource(NativeContent content, TaskScope scope, float display_dpi)
+      : content_(std::move(content)), scope_(std::move(scope)), display_dpi_(display_dpi) {}
+
+  HRESULT STDMETHODCALLTYPE GetPreviewPageCollection(IPrintDocumentPackageTarget* package,
+      IPrintPreviewPageCollection** collection) noexcept final {
+    if (!package || !collection) return E_POINTER;
+    *collection = nullptr;
+    try {
+      winrt::com_ptr<IPrintPreviewDxgiPackageTarget> target;
+      winrt::check_hresult(package->GetPackageTarget(ID_PREVIEWPACKAGETARGET_DXGI,
+          __uuidof(IPrintPreviewDxgiPackageTarget), target.put_void()));
+      winrt::com_ptr<IPrintPreviewDxgiPackageTarget> previous;
+      {
+        std::scoped_lock lock(preview_mutex_);
+        if (stopped_) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        previous = std::exchange(preview_, std::move(target));
+      }
+      return QueryInterface(__uuidof(IPrintPreviewPageCollection), reinterpret_cast<void**>(collection));
+    } catch (...) {
+      return winrt::to_hresult();
+    }
+  }
+
+  HRESULT STDMETHODCALLTYPE Paginate(UINT32, ::IInspectable* options) noexcept final {
+    return Post([options = CopyOptions(options)](NativePrintSource& source) {
+      const auto target = source.PreviewTarget();
+      if (!target) return;
+      try {
+        source.UpdateLayout(options);
+      } catch (...) {
+        source.SaveError();
+      }
+      winrt::check_hresult(target->SetJobPageCount(FinalPageCount, source.Count()));
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE MakePage(UINT32 number, float width, float height) noexcept final {
+    return Post([number, width, height](NativePrintSource& source) {
+      const auto target = source.PreviewTarget();
+      const auto page = number == JOB_PAGE_APPLICATION_DEFINED ? 1U : number;
+      if (!target || !page || page > source.Count()) return;
+      source.DrawPreview(*target, page, {width, height});
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE MakeDocument(::IInspectable* options, IPrintDocumentPackageTarget* target) noexcept final {
+    if (!target) return E_POINTER;
+    winrt::com_ptr<IPrintDocumentPackageTarget> package;
+    package.copy_from(target);
+    return Post([options = CopyOptions(options), package](NativePrintSource& source) {
+      if (source.stopped_) {
+        package->Cancel();
+        return;
+      }
+      try {
+        source.UpdateLayout(options);
+        if (!source.Count()) {
+          package->Cancel();
+          return;
+        }
+        source.WriteDocument(*package);
+      } catch (...) {
+        source.SaveError();
+        package->Cancel();
+      }
+    }, true);
+  }
+
+  void Stop() {
+    winrt::com_ptr<IPrintPreviewDxgiPackageTarget> target;
+    {
+      std::scoped_lock lock(preview_mutex_);
+      stopped_ = true;
+      target = std::move(preview_);
+    }
+  }
+
+  Outcome Result(printing::PrintTaskCompletion completion) const {
+    if (completion == printing::PrintTaskCompletion::Abandoned) {
+      return Outcome::Success({SubmissionOutcome::Cancelled, {}});
+    }
+    if (error_) return Outcome::Failure(*error_);
+    if (completion == printing::PrintTaskCompletion::Submitted) {
+      return Outcome::Success({SubmissionOutcome::Accepted, {}});
+    }
+    if (completion == printing::PrintTaskCompletion::Canceled) {
+      return Outcome::Success({SubmissionOutcome::Cancelled, {}});
+    }
+    return Failure<Submission>(PrintErrorCode::PlatformFailure, "Windows could not submit the print document");
+  }
+
+private:
+  static printing::IPrintTaskOptionsCore CopyOptions(::IInspectable* raw) noexcept {
+    if (!raw) return nullptr;
+    printing::IPrintTaskOptionsCore options{nullptr};
+    raw->QueryInterface(winrt::guid_of<printing::IPrintTaskOptionsCore>(), winrt::put_abi(options));
+    return options;
+  }
+
+  template <class Function>
+  HRESULT Post(Function function, bool after_stop = false) noexcept {
+    try {
+      scope_.Post([self = get_strong(), function = std::move(function), after_stop] {
+        if (self->stopped_ && !after_stop) return;
+        try {
+          function(*self);
+        } catch (...) {
+          self->SaveError();
+        }
+      });
+      return S_OK;
+    } catch (...) {
+      return winrt::to_hresult();
+    }
+  }
+
+  void SaveError() {
+    if (error_) return;
+    try {
+      throw;
+    } catch (const winrt::hresult_error& error) {
+      error_ = PrintError{PrintErrorCode::RenderFailed, winrt::to_string(error.message())};
+    } catch (const std::exception& error) {
+      error_ = PrintError{PrintErrorCode::RenderFailed, error.what()};
+    } catch (...) {
+      error_ = PrintError{PrintErrorCode::RenderFailed, "The Windows print page could not be rendered"};
+    }
+  }
+
+  winrt::com_ptr<IPrintPreviewDxgiPackageTarget> PreviewTarget() {
+    std::scoped_lock lock(preview_mutex_);
+    return preview_;
+  }
+
+  void UpdateLayout(const printing::IPrintTaskOptionsCore& options) {
+    if (!options) winrt::throw_hresult(E_INVALIDARG);
+    const auto page = options.GetPageDescription(1);
+    const auto area = page.ImageableRect;
+    const Size paper{page.PageSize.Width / dips_per_point, page.PageSize.Height / dips_per_point};
+    auto result = ResolveGeometry(paper, {area.X / dips_per_point, area.Y / dips_per_point,
+        area.Width / dips_per_point, area.Height / dips_per_point},
+        paper.width > paper.height ? Orientation::Landscape : Orientation::Portrait,
+        content_.document.options.settings.margins);
+    if (!result.Succeeded()) {
+      geometry_.reset();
+      error_ = std::move(result).Error();
+      return;
+    }
+    const auto geometry = result.Value();
+    if (geometry_ && geometry_->paper_size == geometry.paper_size && geometry_->printable_area == geometry.printable_area &&
+        geometry_->orientation == geometry.orientation && !error_) {
+      return;
+    }
+
+    error_.reset();
+    geometry_ = geometry;
+    painters_.clear();
+    drawings_.clear();
+    if (const auto* document = std::get_if<PrintableDocument>(&content_.document.source)) {
+      auto painters = SelectPainters(*document, geometry, content_.document.options.pages);
+      if (!painters.Succeeded()) {
+        error_ = std::move(painters).Error();
+        return;
+      }
+      painters_ = std::move(painters).Value();
+      drawings_.resize(painters_.size());
+    }
+  }
+
+  UINT32 Count() const {
+    if (!geometry_ || error_) return 0;
+    return static_cast<UINT32>(drawings_.empty() ? content_.selected.size() : drawings_.size());
+  }
+
+  void DrawPage(ID2D1DeviceContext& context, UINT32 index) {
+    const auto& geometry = *geometry_;
+    const auto sheet = D2D1::Matrix3x2F::Scale(dips_per_point, dips_per_point);
+    context.SetTransform(sheet);
+    context.PushAxisAlignedClip(D2DRect(geometry.printable_area), D2D1_ANTIALIAS_MODE_ALIASED);
+    try {
+      DrawContent(context, index, geometry, sheet);
+    } catch (...) {
+      context.PopAxisAlignedClip();
+      throw;
+    }
+    context.PopAxisAlignedClip();
+  }
+
+  void DrawContent(ID2D1DeviceContext& context, UINT32 index, const PageGeometry& geometry,
+                   const D2D1::Matrix3x2F& sheet) {
+    if (content_.image) {
+      const auto& image = *content_.image;
+      const auto dpi = ImageDpi(std::get<FileSnapshot>(content_.document.source));
+      const Size size{static_cast<float>(image.width), static_cast<float>(image.height)};
+      const auto target = PlacePage({size.width * 72 / dpi.width, size.height * 72 / dpi.height},
+          geometry.printable_area, content_.document.options.scaling);
+      DrawBitmap(context, size, image.bgra, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), target);
+      return;
+    }
+    if (content_.pdf) {
+      const auto page = content_.pdf.GetPage(static_cast<UINT32>(content_.selected[index] - 1));
+      const auto size = page.Size();
+      if (!(size.Width > 0 && size.Height > 0 && std::isfinite(size.Width) && std::isfinite(size.Height))) {
+        error_ = PrintError{PrintErrorCode::InvalidDocument, "A PDF page reports invalid dimensions"};
+        winrt::throw_hresult(E_INVALIDARG);
+      }
+      const auto target = PlacePage({size.Width / dips_per_point, size.Height / dips_per_point},
+          geometry.printable_area, content_.document.options.scaling);
+      context.SetTransform(D2D1::Matrix3x2F::Translation(target.x, target.y) * sheet);
+      auto parameters = PdfRenderParams(sc_PdfRenderParamsDefaultSrcRect,
+          static_cast<UINT32>(std::max(1.0F, std::round(target.width))),
+          static_cast<UINT32>(std::max(1.0F, std::round(target.height))));
+      winrt::check_hresult(content_.pdf_renderer->RenderPageToDeviceContext(
+          reinterpret_cast<IUnknown*>(winrt::get_abi(page)), &context, &parameters));
+      context.SetTransform(sheet);
+      return;
+    }
+
+    auto& drawing = drawings_[index];
+    if (!drawing) drawing.emplace(RecordPage(painters_[index], geometry));
+    auto rendered = ReplayPage(*drawing, geometry.paper_size);
+    if (!rendered.Succeeded()) {
+      error_ = rendered.Error();
+      winrt::throw_hresult(E_FAIL);
+    }
+    const auto& bitmap = rendered.Value();
+    const auto pixels = bitmap.Pixels();
+    Bytes premultiplied(pixels.begin(), pixels.end());
+    for (std::size_t i = 0; i < premultiplied.size(); i += 4) {
+      const auto alpha = std::to_integer<unsigned>(pixels[i + 3]);
+      for (std::size_t channel = 0; channel < 3; ++channel) {
+        premultiplied[i + channel] = static_cast<std::byte>(
+            (std::to_integer<unsigned>(pixels[i + channel]) * alpha + 127) / 255);
+      }
+    }
+    DrawBitmap(context, {static_cast<float>(bitmap.PixelWidth()), static_cast<float>(bitmap.PixelHeight())},
+        premultiplied, D2D1::PixelFormat(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        {0, 0, geometry.paper_size.width, geometry.paper_size.height});
+  }
+
+  winrt::com_ptr<ID2D1DeviceContext> CreateContext() {
+    winrt::com_ptr<ID2D1DeviceContext> context;
+    winrt::check_hresult(content_.graphics->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, context.put()));
+    return context;
+  }
+
+  void DrawPreview(IPrintPreviewDxgiPackageTarget& target, UINT32 page, Size extent) {
+    if (!(extent.width > 0 && extent.height > 0 && std::isfinite(extent.width) && std::isfinite(extent.height))) {
+      return;
+    }
+    const auto paper = geometry_->paper_size;
+    const auto dpi = std::min({extent.width / (paper.width * dips_per_point) * display_dpi_,
+        extent.height / (paper.height * dips_per_point) * display_dpi_,
+        4096.0F * 72 / std::max(paper.width, paper.height)});
+    const auto width = static_cast<UINT32>(std::max(1.0F, std::round(paper.width * dpi / 72)));
+    const auto height = static_cast<UINT32>(std::max(1.0F, std::round(paper.height * dpi / 72)));
+    const auto context = CreateContext();
+    context->SetDpi(dpi, dpi);
+    winrt::com_ptr<ID2D1Bitmap1> image;
+    winrt::check_hresult(context->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0,
+        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi), image.put()));
+    context->SetTarget(image.get());
+    context->BeginDraw();
+    context->Clear(D2D1::ColorF(D2D1::ColorF::White));
+    DrawPage(*context, page - 1);
+    winrt::check_hresult(context->EndDraw());
+    winrt::com_ptr<IDXGISurface> surface;
+    winrt::check_hresult(image->GetSurface(surface.put()));
+    const auto result = target.DrawPage(page, surface.get(), dpi, dpi);
+    // Windows can reject the surface if the preview viewport changed while the page was drawn.
+    if (result != E_INVALIDARG) winrt::check_hresult(result);
+  }
+
+  void WriteDocument(IPrintDocumentPackageTarget& package) {
+    const auto context = CreateContext();
+    winrt::com_ptr<ID2D1PrintControl> print;
+    winrt::check_hresult(content_.graphics->CreatePrintControl(content_.imaging.get(), &package, nullptr, print.put()));
+    const auto paper = geometry_->paper_size;
+    const auto size = D2D1::SizeF(paper.width * dips_per_point, paper.height * dips_per_point);
+    const auto count = Count();
+    for (UINT32 index = 0; index < count; ++index) {
+      winrt::com_ptr<ID2D1CommandList> sheet;
+      winrt::check_hresult(context->CreateCommandList(sheet.put()));
+      context->SetTarget(sheet.get());
+      context->BeginDraw();
+      DrawPage(*context, index);
+      winrt::check_hresult(context->EndDraw());
+      context->SetTarget(nullptr);
+      winrt::check_hresult(sheet->Close());
+      winrt::check_hresult(print->AddPage(sheet.get(), size, nullptr));
+    }
+    winrt::check_hresult(print->Close());
+  }
+
+  NativeContent content_;
+  const TaskScope scope_;
+  const float display_dpi_;
+  std::atomic<bool> stopped_ = false;
+  std::mutex preview_mutex_;
+  winrt::com_ptr<IPrintPreviewDxgiPackageTarget> preview_;
+
+  // Layout, drawing, and result interpretation run on the application thread.
+  std::optional<PageGeometry> geometry_;
+  std::vector<PagePainter> painters_;
+  std::vector<std::optional<Drawing>> drawings_;
+  std::optional<PrintError> error_;
+};
+
+std::optional<printing::PrintMediaSize> NativeMedia(std::optional<Size> size) {
+  using printing::PrintMediaSize;
+  if (!size) return PrintMediaSize::Default;
+  constexpr auto points_per_mm = 72.0F / 25.4F;
+  constexpr std::pair<Size, PrintMediaSize> media[] = {
+      {{210 * points_per_mm, 297 * points_per_mm}, PrintMediaSize::IsoA4},
+      {{297 * points_per_mm, 420 * points_per_mm}, PrintMediaSize::IsoA3},
+      {{148 * points_per_mm, 210 * points_per_mm}, PrintMediaSize::IsoA5},
+      {{182 * points_per_mm, 257 * points_per_mm}, PrintMediaSize::JisB5},
+      {{612, 792}, PrintMediaSize::NorthAmericaLetter},
+      {{612, 1008}, PrintMediaSize::NorthAmericaLegal},
+      {{792, 1224}, PrintMediaSize::NorthAmericaTabloid},
+  };
+  for (const auto& [paper, code] : media) {
+    if (std::abs(paper.width - size->width) <= .5F && std::abs(paper.height - size->height) <= .5F) return code;
+  }
+  return std::nullopt;
+}
+
+void ApplyNativeSettings(const printing::PrintTaskOptions& options, const PrintSettings& settings,
+                         printing::PrintMediaSize media) {
+  if (media != printing::PrintMediaSize::Default) options.MediaSize(media);
+  if (settings.orientation) {
+    options.Orientation(*settings.orientation == Orientation::Landscape
+        ? printing::PrintOrientation::Landscape : printing::PrintOrientation::Portrait);
+  }
+  if (settings.copies) options.NumberOfCopies(static_cast<UINT32>(std::min<std::size_t>(*settings.copies, SHRT_MAX)));
+  if (settings.duplex) {
+    options.Duplex(*settings.duplex == Duplex::LongEdge ? printing::PrintDuplex::TwoSidedLongEdge
+        : *settings.duplex == Duplex::ShortEdge ? printing::PrintDuplex::TwoSidedShortEdge : printing::PrintDuplex::OneSided);
+  }
+  if (settings.color) {
+    options.ColorMode(*settings.color == ColorMode::Color ? printing::PrintColorMode::Color
+                                                        : printing::PrintColorMode::Grayscale);
+  }
+  if (const auto extended = options.try_as<printing::IPrintTaskOptions2>()) {
+    if (const auto ranges = extended.PageRangeOptions()) {
+      ranges.AllowCurrentPage(false);
+      ranges.AllowCustomSetOfPages(false);
+    }
+  }
+}
+
+struct NativeDialog {
+  printing::PrintManager manager{nullptr};
+  winrt::event_token requested{};
+  winrt::com_ptr<NativePrintSource> source;
+  winrt::Windows::Foundation::IAsyncOperation<bool> ui{nullptr};
+  bool registered = false;
+
+  ~NativeDialog() {
+    if (source) source->Stop();
+    if (registered) manager.PrintTaskRequested(requested);
+  }
+};
+
+Task<NativeOutcome> TryNativeDialog(WindowHandle owner, const Document& document) {
+  const auto media = NativeMedia(document.options.settings.paper_size);
+  if (!media) co_return std::nullopt;
+  struct RuntimeApartment {
+    HRESULT result = RoInitialize(RO_INIT_SINGLETHREADED);
+    ~RuntimeApartment() { if (SUCCEEDED(result)) RoUninitialize(); }
+  } apartment;
+  if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE) co_return std::nullopt;
+
+  auto dialog = std::make_shared<NativeDialog>();
+  winrt::com_ptr<IPrintManagerInterop> interop;
+  try {
+    if (!printing::PrintManager::IsSupported()) co_return std::nullopt;
+    interop = winrt::get_activation_factory<printing::PrintManager, IPrintManagerInterop>();
+    const auto window = windows::GetPlatformWindow(owner);
+    if (!window) co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
+    winrt::check_hresult(interop->GetForWindow(window, winrt::guid_of<printing::PrintManager>(), winrt::put_abi(dialog->manager)));
+  } catch (const winrt::hresult_error&) {
+    co_return std::nullopt;
+  }
+
+  auto prepared = co_await RunWorker(OpenNativeContent, document);
+  if (!prepared.Succeeded()) {
+    if (prepared.Error().code == PrintErrorCode::PlatformFailure) co_return std::nullopt;
+    co_return Outcome::Failure(std::move(prepared).Error());
+  }
+  const auto window = windows::GetPlatformWindow(owner);
+  if (!window) co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
+  const auto scope = UseApplicationTaskScope();
+  const auto dpi = GetDpiForWindow(window);
+  dialog->source = winrt::make_self<NativePrintSource>(std::move(prepared).Value(), scope,
+      dpi ? static_cast<float>(dpi) : 96.0F);
+  const auto title = winrt::to_hstring(document.options.title);
+  const auto started = std::make_shared<std::atomic<bool>>(false);
+  co_return co_await AwaitCallback<NativeOutcome>(
+      [dialog, interop, scope, title, window, started, settings = document.options.settings, media = *media](
+          CallbackCompletion<NativeOutcome> completion) -> std::function<void()> {
+    try {
+      const auto source = dialog->source;
+      dialog->requested = dialog->manager.PrintTaskRequested(
+          [source, scope, title, settings, media, completion, started](
+              const printing::PrintManager&, const printing::PrintTaskRequestedEventArgs& event) {
+        started->store(true);
+        try {
+          auto task = event.Request().CreatePrintTask(title, [source](const printing::PrintTaskSourceRequestedArgs& args) {
+            args.SetSource(source.as<printing::IPrintDocumentSource>());
+          });
+          task.Completed([scope, source, completion](const printing::PrintTask&,
+                                                    const printing::PrintTaskCompletedEventArgs& args) {
+            const auto result = args.Completion();
+            scope.Post([source, completion, result] { completion.Complete(source->Result(result)); });
+          });
+          ApplyNativeSettings(task.Options(), settings, media);
+        } catch (const winrt::hresult_error& error) {
+          completion.Complete(Failure<Submission>(PrintErrorCode::PlatformFailure, winrt::to_string(error.message())));
+        }
+      });
+      dialog->registered = true;
+      winrt::check_hresult(interop->ShowPrintUIForWindowAsync(window,
+          winrt::guid_of<winrt::Windows::Foundation::IAsyncOperation<bool>>(), winrt::put_abi(dialog->ui)));
+      dialog->ui.Completed([completion, started](const winrt::Windows::Foundation::IAsyncOperation<bool>& operation,
+                                                  winrt::Windows::Foundation::AsyncStatus status) {
+        try {
+          if (status == winrt::Windows::Foundation::AsyncStatus::Completed && operation.GetResults()) return;
+          if (started->load()) {
+            completion.Complete(Failure<Submission>(PrintErrorCode::Unavailable, "Windows did not open the print window"));
+          } else {
+            completion.Complete(std::nullopt);
+          }
+        } catch (const winrt::hresult_error& error) {
+          completion.Complete(Failure<Submission>(PrintErrorCode::PlatformFailure, winrt::to_string(error.message())));
+        }
+      });
+    } catch (const winrt::hresult_error& error) {
+      if (started->load()) {
+        completion.Complete(Failure<Submission>(PrintErrorCode::PlatformFailure, winrt::to_string(error.message())));
+      } else {
+        completion.Complete(std::nullopt);
+      }
+    }
+    return [dialog] {
+      dialog->source->Stop();
+      try {
+        if (dialog->ui) dialog->ui.Cancel();
+      } catch (const winrt::hresult_error&) {
+      }
+    };
+  });
+}
+
+#endif
+
 Outcome Spool(std::stop_token stop, PrintDevice device, Document document, PageGeometry geometry) {
   const Apartment apartment;
   if (FAILED(apartment.result)) return Failure<Submission>(PrintErrorCode::PlatformFailure, "Could not initialize Windows imaging");
@@ -587,6 +1150,10 @@ public:
   }
 
   Task<Outcome> ShowAsync(WindowHandle owner, Document document) override {
+#if defined(HUXERUI_PRINT_WINRT_DIALOG)
+    auto native = co_await TryNativeDialog(owner, document);
+    if (native) co_return std::move(*native);
+#endif
     auto defaults = co_await RunWorker(DefaultDestination);
     const auto parent = windows::GetPlatformWindow(owner);
     if (!parent) co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");

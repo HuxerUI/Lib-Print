@@ -93,7 +93,7 @@ if (APPLE)
     if (IOS)
         target_link_libraries(huxerui_print PRIVATE "-framework UIKit")
     else ()
-        target_link_libraries(huxerui_print PRIVATE "-framework AppKit" "-framework PDFKit"
+        target_link_libraries(huxerui_print PRIVATE "-framework AppKit"
                 "-framework ApplicationServices" cups)
     endif ()
 endif ()
@@ -109,7 +109,7 @@ endif ()
 if (WIN32)
     target_link_libraries(huxerui_print PRIVATE comdlg32 gdi32 ole32 winspool windowscodecs)
     if (MSVC)
-        target_link_libraries(huxerui_print PRIVATE windowsapp)
+        target_link_libraries(huxerui_print PRIVATE d2d1 d3d11 windows.data.pdf windowsapp)
     endif ()
 endif ()
 
