@@ -14,7 +14,7 @@ std::string Describe(const PrintResult<Submission>& result) {
   if (!result.Succeeded()) {
     return result.Error().message;
   }
-  switch (result.Value().outcome) {
+  switch (result->outcome) {
     case SubmissionOutcome::Accepted: return "Print submission accepted.";
     case SubmissionOutcome::Cancelled: return "Printing was cancelled.";
     case SubmissionOutcome::FlowOpened: return "The browser opened its print flow.";

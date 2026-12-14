@@ -287,7 +287,7 @@ private:
        static_cast<float>(imageable.size.width), static_cast<float>(imageable.size.height)},
       info.orientation == NSPaperOrientationLandscape ? Orientation::Landscape : Orientation::Portrait, margins_);
   if (geometry.Succeeded()) {
-    area_ = geometry.Value().printable_area;
+    area_ = geometry->printable_area;
     paperHeight_ = paper.height;
   }
   const auto count = pages_->Prepare(std::move(geometry));
@@ -587,7 +587,7 @@ public:
     if (!setup.Succeeded()) {
       co_return PrintResult<Submission>::Failure(std::move(setup).Error());
     }
-    auto pdf = co_await BuildPdfAsync(document, setup.Value().geometry);
+    auto pdf = co_await BuildPdfAsync(document, setup->geometry);
     if (!pdf.Succeeded()) {
       co_return PrintResult<Submission>::Failure(std::move(pdf).Error());
     }

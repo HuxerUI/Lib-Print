@@ -1159,7 +1159,7 @@ public:
     if (!parent) co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
     auto device = Dialog(parent, document.options.settings, std::move(defaults));
     if (!device.Succeeded()) co_return Outcome::Failure(std::move(device).Error());
-    if (!device.Value().dc) co_return Outcome::Success({SubmissionOutcome::Cancelled, {}});
+    if (!device->dc) co_return Outcome::Success({SubmissionOutcome::Cancelled, {}});
     co_return co_await Print(std::move(device).Value(), std::move(document));
   }
 

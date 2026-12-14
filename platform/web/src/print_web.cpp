@@ -309,7 +309,7 @@ public:
       co_return Failure<Submission>(PrintErrorCode::Unavailable, "The originating print window has closed");
     }
     if (const auto* pages = std::get_if<RasterPages>(&document.source)) {
-      co_return co_await OpenPrintFlow(RasterMarkup(document.options.title, *pages, geometry.Value().paper_size),
+      co_return co_await OpenPrintFlow(RasterMarkup(document.options.title, *pages, geometry->paper_size),
                                        {}, document.options, geometry.Value());
     }
     const auto& file = std::get<FileSnapshot>(document.source);
@@ -317,7 +317,7 @@ public:
 #if defined(HUXERUI_PRINT_HAVE_PDFJS)
       std::ostringstream markup;
       markup.imbue(std::locale::classic());
-      BeginSheets(markup, document.options.title, geometry.Value().paper_size);
+      BeginSheets(markup, document.options.title, geometry->paper_size);
       co_return co_await OpenPrintFlow(std::move(markup).str(), file.bytes, document.options, geometry.Value());
 #else
       co_return Failure<Submission>(PrintErrorCode::UnsupportedFormat, "This web build does not include PDF.js");

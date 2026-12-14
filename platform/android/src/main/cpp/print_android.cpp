@@ -111,7 +111,7 @@ Task<PrintResult<JobStatus>> QueryJobStatus(std::string id) {
   if (!result.Succeeded()) {
     co_return PrintResult<JobStatus>::Failure(std::move(result).Error());
   }
-  const auto& status = result.Value().AsString();
+  const auto& status = result->AsString();
   const auto state = status == "pending" ? JobStatus::Pending : status == "queued" ? JobStatus::Queued
       : status == "printing" ? JobStatus::Printing : status == "blocked" ? JobStatus::Blocked
       : status == "completed" ? JobStatus::Completed : status == "cancelled" ? JobStatus::Cancelled
@@ -133,7 +133,7 @@ Task<Outcome> Print(WindowHandle owner, Document document) {
   if (!started.Succeeded()) {
     co_return Outcome::Failure(std::move(started).Error());
   }
-  const std::string id(started.Value().AsString());
+  const std::string id(started->AsString());
   const auto job = [&] {
     return Access::MakeJob([id] { return QueryJobStatus(id); }, [id] { return CancelJob(id); });
   };
@@ -142,7 +142,7 @@ Task<Outcome> Print(WindowHandle owner, Document document) {
     if (!result.Succeeded()) {
       co_return Outcome::Failure(std::move(result).Error());
     }
-    const auto& fields = result.Value().AsObject();
+    const auto& fields = result->AsObject();
     const auto phase = fields.at("phase").AsString();
     if (phase == "accepted") {
       co_return Outcome::Success({SubmissionOutcome::Accepted, job()});

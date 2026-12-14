@@ -228,7 +228,7 @@ PrintResult<void> RenderFile(std::stop_token stop, const Document& document, con
     if (!decoded.Succeeded()) {
       return PrintResult<void>::Failure(decoded.Error());
     }
-    auto* image = decoded.Value().get();
+    auto* image = decoded->get();
     const auto dpi = [&](const char* key) {
       const auto text = gdk_pixbuf_get_option(image, key);
       const auto value = text ? g_ascii_strtod(text, nullptr) : 0;
@@ -256,7 +256,7 @@ PrintResult<void> RenderRasterPages(std::stop_token stop, const RasterPages& pag
     if (!decoded.Succeeded()) {
       return Failure<void>(PrintErrorCode::RenderFailed, decoded.Error().message);
     }
-    auto drawn = DrawImage(context, decoded.Value().get(), clip, pages.target);
+    auto drawn = DrawImage(context, decoded->get(), clip, pages.target);
     if (!drawn.Succeeded()) {
       return drawn;
     }
@@ -368,7 +368,7 @@ public:
     if (!setup.Value()) {
       co_return Outcome::Success({SubmissionOutcome::Cancelled, {}});
     }
-    auto* settings = gtk_print_setup_get_print_settings(setup.Value().get());
+    auto* settings = gtk_print_setup_get_print_settings(setup->get());
     if (gtk_print_settings_get_print_pages(settings) != GTK_PRINT_PAGES_ALL ||
         gtk_print_settings_get_page_set(settings) != GTK_PAGE_SET_ALL) {
       co_return Failure<Submission>(PrintErrorCode::Unsupported,
@@ -398,7 +398,7 @@ public:
     if (!setup.Succeeded()) {
       co_return Outcome::Failure(std::move(setup).Error());
     }
-    auto pdf = co_await BuildPdf(document, setup.Value().geometry);
+    auto pdf = co_await BuildPdf(document, setup->geometry);
     if (!pdf.Succeeded()) {
       co_return Outcome::Failure(std::move(pdf).Error());
     }

@@ -321,10 +321,10 @@ PrintResult<std::vector<PagePainter>> SelectPainters(const PrintableDocument& do
   using Result = PrintResult<std::vector<PagePainter>>;
   auto pages = document.paginate(geometry);
   if (!pages.Succeeded()) return Result::Failure(std::move(pages).Error());
-  const auto selected = SelectPages(pages.Value().size(), ranges);
+  const auto selected = SelectPages(pages->size(), ranges);
   if (!selected.Succeeded()) return Result::Failure(selected.Error());
   std::vector<PagePainter> painters;
-  painters.reserve(selected.Value().size());
+  painters.reserve(selected->size());
   for (const auto number : selected.Value()) {
     auto& painter = pages.Value()[number - 1];
     if (!painter) return Failure<std::vector<PagePainter>>(PrintErrorCode::InvalidDocument, "A selected page has no painter");
