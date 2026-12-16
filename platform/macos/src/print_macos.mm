@@ -4,7 +4,7 @@
 #import <ImageIO/ImageIO.h>
 
 #include "../../../src/print_internal.h"
-#include "../../cups/src/print_queue.h"
+#include "../../../src/print_queue.h"
 
 #include <algorithm>
 #include <cmath>

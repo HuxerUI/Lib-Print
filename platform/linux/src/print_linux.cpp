@@ -1,5 +1,5 @@
 #include "../../../src/print_internal.h"
-#include "../../cups/src/print_queue.h"
+#include "../../../src/print_queue.h"
 
 #include <huxerui/linux/platform_registry.h>
 

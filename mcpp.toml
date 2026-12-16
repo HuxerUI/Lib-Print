@@ -34,7 +34,7 @@ sources      = []
 include_dirs = ["include"]
 
 [target.macos.build]
-sources = ["platform/macos/src/print_macos.mm", "platform/cups/src/print_queue.cpp"]
+sources = ["platform/macos/src/print_macos.mm"]
 cxxflags = ["-fobjc-arc"]
 
 [target.macos.runtime]
@@ -62,7 +62,7 @@ sources = ["platform/android/src/main/cpp/print_android.cpp"]
 sources = ["platform/web/src/print_web.cpp"]
 
 [target.'cfg(all(os = "linux", not(env = "android")))'.build]
-sources = ["platform/linux/src/print_linux.cpp", "platform/cups/src/print_queue.cpp"]
+sources = ["platform/linux/src/print_linux.cpp"]
 defines = ["HUXERUI_PRINT_PLATFORM_BACKEND"]
 
 [target.'cfg(all(os = "linux", not(env = "android")))'.runtime]

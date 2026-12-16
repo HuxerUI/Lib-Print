@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../../src/print_internal.h"
+#include "print_internal.h"
 
 namespace huxerui::print::detail {
 
