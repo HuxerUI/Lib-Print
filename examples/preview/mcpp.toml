@@ -9,7 +9,7 @@ name = "Print Preview"
 id   = "org.huxerui.lib.print.preview"
 
 [dependencies]
-huxerui.huxerui = "0.5.5"
+huxerui.huxerui = "0.9.0"
 Print = { path = "../.." }
 
 # `app` is a program on the desktop and the Web and the application's shared library on Android.
