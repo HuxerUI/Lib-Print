@@ -1,7 +1,11 @@
 [package]
-name     = "Print"
-version  = "0.1.0"
-standard = "c++23"
+namespace   = "huxerui"
+name        = "print"
+version     = "0.1.0"
+standard    = "c++23"
+license     = "MIT"
+repo        = "https://github.com/HuxerUI/Lib-Print"
+description = "Cross-platform document printing and print dialog library for HuxerUI"
 
 # The library's public identity. huxerui.rules derives the resource namespace from it the way the CMake
 # declaration does, so both declarations project the same library. `name`, `id`, and `namespace` are the
@@ -19,14 +23,14 @@ namespace = "huxerui::print"
 # cpp_modules_gen = true
 
 [dependencies]
-huxerui.huxerui = "0.9.5"
+huxerui.huxerui = "0.9.6"
 
 [targets.huxerui_print]
 kind = "lib"
 
 # The module an mcpp consumer imports; a CMake consumer includes the headers.
 [lib]
-path = "modules/Print.cppm"
+path = "modules/print.cppm"
 
 [build]
 # huxerui.rules selects the sources and transforms composables.
