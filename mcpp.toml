@@ -23,7 +23,7 @@ namespace = "huxerui::print"
 # cpp_modules_gen = true
 
 [dependencies]
-huxerui.huxerui = "0.9.6"
+huxerui.huxerui = "0.9.7"
 
 [targets.huxerui_print]
 kind = "lib"
