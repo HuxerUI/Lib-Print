@@ -57,7 +57,7 @@ sources = ["platform/windows/src/print_windows.cpp"]
 defines = ["UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN", "WINVER=0x0A00", "_WIN32_WINNT=0x0A00"]
 
 [target.windows.runtime]
-libraries = ["comdlg32", "d2d1", "d3d11", "gdi32", "windows.data.pdf", "ole32", "windowscodecs", "windowsapp", "winspool"]
+libraries = ["comdlg32", "d2d1", "d3d11", "gdi32", "ole32", "windowscodecs", "windowsapp", "winspool"]
 
 [target.'cfg(env = "android")'.build]
 sources = ["platform/android/src/main/cpp/print_android.cpp"]

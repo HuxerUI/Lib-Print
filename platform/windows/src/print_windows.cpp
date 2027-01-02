@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objbase.h>
 #include <commdlg.h>
 #include <wincodec.h>
 #include <winspool.h>

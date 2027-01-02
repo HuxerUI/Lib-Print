@@ -66,6 +66,14 @@ void configure_web() {
     }
 }
 
+void configure_windows() {
+    // mcpp treats dotted entries in mcpp.toml's libraries list as relative file paths,
+    // whereas mcpp::link_lib passes a bare library name in the active linker's dialect.
+    if (std::string_view(mcpp::target_env()) == "msvc") {
+        mcpp::link_lib("windows.data.pdf");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -75,6 +83,8 @@ int main() {
     const std::string_view os = mcpp::target_os();
     if (os == "emscripten") {
         configure_web();
+    } else if (os == "windows") {
+        configure_windows();
     } else if (os == "linux" && std::string_view(mcpp::target_env()) != "android" && !configure_linux()) {
         return 1;
     }
